@@ -22,7 +22,9 @@ function Copy-Variant([string]$source, [string]$target, [string]$name) {
 
 function Get-Under([string]$dir) {
     $prefix = $dir.TrimEnd('\') + '\'
-    @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($prefix, 'OrdinalIgnoreCase') })
+    # Path asks Windows each time it is read, and any process of the machine may
+    # end between two reads: read it once.
+    @(Get-Process | Where-Object { ([string]$_.Path).StartsWith($prefix, 'OrdinalIgnoreCase') })
 }
 
 function Stop-Sandbox { Get-Under $Sandbox | Stop-Process -Force -ErrorAction SilentlyContinue }
