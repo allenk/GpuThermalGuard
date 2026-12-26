@@ -11,10 +11,24 @@ GpuThermalGuard 持續監控 GPU telemetry；偵測到危險溫度或快速上�
 
 ![GTG 面板畫在 4K 的 Direct3D 12 遊戲畫面內：溫度、功率、VRAM、GPU、CPU、RAM、網路與 FPS，頂部是時鐘，FPS 卡上顯示已玩 19 分鐘](docs/images/overlay-dx12-4k.jpg)
 
-## 1.3 新功能
+## 1.3.17 新功能
+
+這是 1.3.0 之後下一個公開版本。中間的版本沒有在這裡發佈，改動都收在這一版。
+
+- **GPU 驅動被重置時會示警，並降低功率。** Windows 記錄到驅動重置（TDR）時，GTG 會跳出警示，直到你按掉為止，並把顯示卡維持在安全功率，等你手動恢復。只有驅動錯誤、沒有重置時，只示警（[驅動重置之後](#驅動重置之後)）。
+- **AI agent 可以使用 GTG，範圍由你決定。** GTG 旁邊的 `gtg-mcp.exe` 是一個 MCP server。Agent 可以讀 GTG 的資料、暫時試一個功率上限，也可以把它存下來。你沒勾選之前，全部都是關的（[AI agent（MCP）](#ai-agentmcp)）。
+- **從 Details 結束 process。** 某個程式占住你需要的記憶體或 GPU 時用得到（[結束 process](#結束-process)）。
+- **Host View。** 對主機項目雙擊，每台配對的主機各有一頁：連線、評估、版本和所有讀值（[Host View](#host-view)）。
+- **沒有 NVIDIA GPU 也看得到 GPU 和 VRAM。** AMD 和 Intel 的顯示晶片（內顯也算）由 Windows 提供讀值。只監看，沒有保護（[沒有 NVIDIA GPU 時](#沒有-nvidia-gpu-時)）。
+- **OSD 背景**，從不透明到完全沒有底色（[OSD 背景](#osd-背景)）。
+- **從另一台 GTG 更新。** 給不該連到 GitHub 或共用資料夾的機器用（[更新](#更新)）。
+- **修正幾項讀值。** App 的 RAM 會算進它對映的檔案；網路是最近一秒的速率；FPS 讀得到 32 位元程式，也讀得到同時畫兩個視窗的程式。FPS 偏低不再算警示。
+- **啟動時，顯示卡的功率上限若高於你設定的工作功率上限，GTG 會把它降下來。** 以前要等你按套用才會（[保護流程](#保護流程)）。
+
+## 1.3.0 加入的功能
 
 - **Direct3D 12 overlay 又掛得上了。** 某次 Windows 更新帶來的 Direct3D 12 runtime（`D3D12Core.dll` 10.0.26100.9818），`Signal` 開頭的指令太短，放不下 overlay 的 patch。從那之後，這台機器上的 Direct3D 12 遊戲全部被拒絕。現在 `Signal` 改成換掉 command queue vtable 裡的指標（[以 Splice 打造](#以-splice-打造)）。
-- **Details。** 對某個項目雙擊，就能看到背後前十名的 app：每個 app 的 GPU、VRAM、CPU、RAM 與網路用量，是哪個 process、在哪個資料夾工作（[Details](#details)）。
+- **Details。** 對某個項目雙擊，就能看到背後前十名的 app，以及每個 app 的 GPU、VRAM、CPU、RAM 與網路用量。再對某個 app 雙擊，就會打開它工作的資料夾（[Details](#details)）。
 - **Overlay 的 log 講得更清楚。** 啟動 log 會記下是哪個遊戲、它跑在哪一版 Direct3D 12 runtime 上，也分得出遊戲是被關掉，還是真的失敗。
 
 ## 1.2 加入的功能
@@ -49,16 +63,18 @@ GpuThermalGuard 持續監控 GPU telemetry；偵測到危險溫度或快速上�
 
 ## 下載
 
-每個版本提供兩個套件。兩者裡的 EXE 是同一個檔案；overlay 就是放在它旁邊的那個 DLL。
+每個版本提供兩個套件。兩者裡的程式是同樣的檔案；overlay 就是放在旁邊的那個 DLL。
 
 | 套件 | 內容 | 適合 |
 | --- | --- | --- |
-| `GpuThermalGuard-<version>-windows-x64.zip` **（推薦）** | `GpuThermalGuard.exe`、`gtg_overlay.dll` | 所有人；全螢幕遊戲中看得到面板的唯一方式 |
-| `GpuThermalGuard-<version>-no-overlay-windows-x64.zip` | `GpuThermalGuard.exe` | 確定用不到遊戲內 overlay 的機器 |
+| `GpuThermalGuard-<version>-windows-x64.zip` **（推薦）** | `GpuThermalGuard.exe`、`gtg_overlay.dll`、`gtg-mcp.exe` | 所有人；全螢幕遊戲中看得到面板的唯一方式 |
+| `GpuThermalGuard-<version>-no-overlay-windows-x64.zip` | `GpuThermalGuard.exe`、`gtg-mcp.exe` | 確定用不到遊戲內 overlay 的機器 |
 
 EXE 旁邊沒有 `gtg_overlay.dll` 時，Overlay 相關設定不會顯示，也不會註冊熱鍵。之後放入 DLL 並重新啟動 GTG 即可啟用。
 
-從 1.2.5 起，每個 Release 另外附上單獨的 `gtg-update.json`、`GpuThermalGuard.exe` 與 `gtg_overlay.dll`。這三個檔案是給 GTG 的更新功能讀的；要手動安裝請下載 ZIP。1.1.0 沒有更新功能，從 1.1.0 換到 1.2.5 需要手動裝一次。
+`gtg-mcp.exe` 是給 [AI agent](#ai-agentmcp) 用的。沒有 agent 的 client 啟動它，它什麼都不做；沒有它，GTG 也照常運作。
+
+從 1.2.5 起，每個 Release 另外附上單獨的 `gtg-update.json`、`GpuThermalGuard.exe` 與 `gtg_overlay.dll`，從 1.3.17 起再加上 `gtg-mcp.exe`。這些檔案是給 GTG 的更新功能讀的；要手動安裝請下載 ZIP。1.1.0 沒有更新功能，從 1.1.0 換到 1.2.5 需要手動裝一次。
 
 ## 畫面
 
@@ -164,9 +180,15 @@ Splice 1.3 加入另一種 hook method 的做法：不改函式的程式碼，�
 
 ### 卡片
 
-主視窗 OSD 大小旁邊的 **卡片** 勾選後，展開 OSD 改用卡片呈現：一排兩張，照你的排列順序，每張有完整讀值、視窗內的最高值、FPS 的影格來源，以及自己的曲線和門檻線。橫條與卡片用的是同一個視窗，切換時 OSD 不會移動，也不會改變大小。預設不勾選。
+<img src="docs/images/osd-cards.png" alt="以卡片呈現的展開 OSD，一排兩張：溫度、功率、GPU、VRAM、CPU、RAM 各有讀值與曲線，溫度和 VRAM 標出最高值；NET 顯示雙向流量；Hosts 用直條顯示兩台配對的 PC；最下面的 FPS 標示繪圖 API 與解析度" width="560">
+
+主視窗 OSD 大小旁邊的 **卡片** 勾選後，展開 OSD 改用卡片呈現：一排兩張，照你的排列順序，每張有完整讀值、視窗內的最高值、FPS 的影格來源，以及自己的曲線和門檻線。橫條與卡片用的是同一個視窗，切換時 OSD 不會移動，也不會改變大小。預設不勾選。（擷取自英文介面。）
 
 改變 OSD 大小時，OSD 的右上角會固定不動，貼在螢幕右緣的 OSD 就會一直貼著。
+
+### OSD 背景
+
+主視窗的 **OSD 背景** 決定 OSD 底板有多實，從 100 %（不透明）到 0 %，預設 85 %。不管選哪一段，文字、曲線和警示都維持原來的清晰度。OSD 底下常常是白色視窗的話，90 % 以上比較好讀。遊戲內 overlay 用同一個設定。
 
 ### Compact 精簡 OSD
 
@@ -188,7 +210,7 @@ Splice 1.3 加入另一種 hook method 的做法：不改函式的程式碼，�
 
 ### Tiny
 
-精簡 OSD 可以收成頂部下方的一小格：每個項目一根直條，照你的排列順序，下面標著英文首字母 —— `T P G V C R F N`，主機是 `H` —— 不顯示數字。某個項目需要你看一眼時，它的直條會變亮、呼吸：規則跟[高負載程式](#高負載程式)相同，溫度與功率看保護狀態，FPS 則是跟最近的中位數差超過 10 %。
+精簡 OSD 可以收成頂部下方的一小格：每個項目一根直條，照你的排列順序，下面標著英文首字母 —— `T P G V C R F N`，主機是 `H` —— 不顯示數字。某個項目需要你看一眼時，它的直條會變亮、呼吸：規則跟[高負載程式](#高負載程式)相同，溫度與功率看保護狀態。FPS 那根只顯示現在跟最近的中位數差多少，不會變成警示。
 
 收合鈕是 OSD 底邊正中央的小記號，游標移到 OSD 上才會出現。收合與展開都固定右上角，選擇會記住。遊戲內 overlay 也是同樣的樣子；右上角的箭頭照舊打開展開 OSD。
 
@@ -237,14 +259,28 @@ GPU、VRAM、CPU 或 RAM 持續偏高時，造成負載的程式名稱會出現�
 
 ### Details
 
-曲線上的名字只告訴你誰排第一，**Details** 把其他的也列出來。在展開 OSD 對 GPU、VRAM、CPU 或 RAM 雙擊（lane 或卡片都可以），同一個視窗、同一個頂部底下就換成前十名 app 的表格，排法跟工作管理員差不多：一列一個 app，附上它有幾個 process，GPU、VRAM、CPU、RAM、NET 五欄各自依佔整體的比例上色。一打開是照你雙擊的那個項目排序，點欄位標題可以換。沒在用的 app 不會列出來。
+曲線上的名字只告訴你誰排第一，**Details** 把其他的也列出來。在展開 OSD 對 GPU、VRAM、CPU 或 RAM 雙擊（lane 或卡片都可以），同一個視窗、同一個頂部底下就換成前十名 app 的表格，排法跟工作管理員差不多：一列一個 app，附上它有幾個 process，GPU、VRAM、CPU、RAM、NET 五欄各自依佔整體的比例上色。一打開是照你雙擊的那個項目排序，點欄位標題可以換。沒在用的 app 不會列出來。（下圖擷取自英文介面。）
 
-- **精簡 OSD 也能開。** 每個 cell 雙擊都會開 Details，只有 RAM 和 NET 維持原本的雙擊功能。展開 OSD 頂部、chevron 左邊的列表按鈕會開在 GPU；沒有 GPU 欄時（沒有 NVIDIA GPU，或不只一張）開在 CPU。
-- **到底是哪個 process。** 一個 app 可能有好幾個 process，同一個 `python.exe` 底下可能是兩個毫不相干的 server。所以 Details 每一列、每一欄都記下用量最大的那個 process。點 **應用程式** 標題，名稱會換成那個 process 的工作位置（工作目錄的最後一層），再點一次換成 PID。滑鼠停在某一列，底部會顯示 `PID · 路徑`；雙擊那一列，用檔案總管開啟那個資料夾，只限本機磁碟，網路路徑一律不開。GTG 只讀 64 位元 process 的工作目錄，只在 Details 開著時讀，而且從不讀 command line，因為裡面可能帶著金鑰。
+<img src="docs/images/osd-details.png" alt="在 RAM 開啟的 Details：前十名 app 依 RAM 排序，每列附 process 數，GPU、VRAM、CPU、RAM、NET 五欄依佔比上色，右上角是 Reclaim（回收），底部顯示每秒讀取 906 個 process" width="560">
+
+- **精簡 OSD 也能開。** 每個 cell 雙擊都會開 Details，但 RAM 和 NET 維持原本的雙擊功能，主機則是開 [Host View](#host-view)。展開 OSD 頂部、chevron 左邊的列表按鈕會開在 GPU；沒有 GPU 欄時（NVIDIA GPU 不只一張，或 Windows 讀不到任何 GPU）開在 CPU。
+- **到底是哪個 process。** 一個 app 可能有好幾個 process，同一個 `python.exe` 底下可能是兩個毫不相干的 server。所以 Details 每一列、每一欄都記下用量最大的那個 process。點 **應用程式** 標題，名稱會換成那個 process 的工作位置（工作目錄的最後一層），再點一次換成 PID。
+- **打開它工作的資料夾。** 光看 `Python (4)` 吃掉 40 GiB VRAM，看不出是哪個專案。滑鼠停在那一列，底部會顯示那個 process 的 `PID · 路徑`；雙擊那一列，檔案總管就打開它的工作目錄。只限本機磁碟，網路路徑一律不開。GTG 只讀 64 位元 process 的工作目錄，只在 Details 開著時讀，而且從不讀 command line，因為裡面可能帶著金鑰。
+- **RAM 算的是什麼。** App 各個 process 自己占用的記憶體，加上對映檔案最多的那個 process 所對映的檔案。有些模型 server 用對映的方式讀權重，權重也會算在它頭上；工作管理員的「處理程序」頁不算這一塊。
 - **每個 app 的網路。** NET 欄單位是 MB/s，來自 Kernel-Network ETW trace。這個 trace 只在 Details 開著時跑，而且需要系統管理員權限，沒有的話欄位會直接說。流量算在 Windows 歸給誰的那一邊：跟別台機器之間的 SMB 算 System，WSL 經 NAT 往外送的流量完全看不到，Windows 與 WSL 之間的流量算在 Windows 這端。
 - **動作。** 依 RAM 排序時，右上角是 **回收**（[釋放主機記憶體](#釋放主機記憶體)）；依 NET 排序時是 **測延遲**（[網路路徑的評價](#網路路徑的評價)）。
 
 按 `‹` 回到 lane 或卡片。收合或隱藏 OSD 都會關掉 Details，遊戲內 overlay 也從來不畫它。表格的資料跟高負載程式來自同一個低優先權的 sampler，多出來的工作只在 Details 開著時做；就算 **高負載程式** 關著，開 Details 時它也會跑。
+
+#### 結束 process
+
+記憶體或 GPU 被某個程式吃光時，工作管理員可能要等很久才打得開，找起來也慢。在 Details 點一列，就選定那一列背後的 process，也就是底部那行標出 PID 的那一個，右上角的按鈕會變成 **結束**。按一下，按鈕變成 **確定？**，三秒內再按一次才會動作。
+
+GTG 會先請程式自己關閉，跟按它的 X 一樣，然後等五秒。程式有回應但沒有關（可能在問你要不要存檔），GTG 就停在這裡，按鈕變成 **強制**，一樣要按兩下。程式沒有回應，或根本沒有視窗，就直接強制結束。
+
+- 結束的是一個 process，不是整列。以 `Python (4)` 來說，是目前排序的那一欄用量最大的那一個。
+- 強制結束時，程式裡沒存的東西會不見。
+- GTG 不會結束自己、Windows 不能沒有的 process、系統核心的 process，也不會結束桌面殼層。除此之外，它打得開的都能結束，包括服務和虛擬機；它又是以系統管理員身分執行。按第二下之前，請先看清楚名稱。
 
 ### 可選的主機 RAM
 
@@ -268,7 +304,7 @@ GPU、VRAM、CPU 或 RAM 持續偏高時，造成負載的程式名稱會出現�
 
 **網路** 預設勾選，面板增加網路項目。單一小卡以兩條曲線同時呈現雙向流量，下方填入半透明漸層：上為接收，下為傳送。
 
-取用的介面是「預設路由實際使用的那一張」，每三秒重新確認一次，所以 VPN 連上或網線被拔掉時，它跟著流量走，而不是跟著開機時選定的名字走。計數來自現有顯示節拍上的 `GetIfEntry2`；只要讀值不可信就拒絕輸出而不是猜測 —— 計數倒退、間隔超過五秒、介面在中途換掉、或速率高於該連線的實體上限。
+數字是最近一秒的速率，算的是整張網卡，不是某一個程式。取用的介面是「預設路由實際使用的那一張」，每三秒重新確認一次，所以 VPN 連上或網線被拔掉時，它跟著流量走，而不是跟著開機時選定的名字走。計數來自現有顯示節拍上的 `GetIfEntry2`；只要讀值不可信就拒絕輸出而不是猜測 —— 計數倒退、間隔超過五秒、介面在中途換掉、或速率高於該連線的實體上限。
 
 雙向一律以 **MB/s** 呈現。在這麼小的面積上，會變動的單位是讀不出來的 —— 眼睛讀的是數字而不是後綴，800 KB/s 擺在 12 MB/s 旁邊看起來反而比較大。
 
@@ -308,6 +344,8 @@ Vulkan 與 OpenGL 不會產生 composition token，讀值是送出的影格率�
 
 在能夠判斷的情況下，卡片同時標示產生這個數字的來源：`D9`、`D11`、`D12`、`VK` 或 `GL`，以及程式實際送出的解析度。無法辨識的部分就不顯示 —— 不做任何猜測。這裡的解析度是程式送上畫面的 swapchain；對使用 DLSS 或 FSR 放大的遊戲而言就是它的輸出尺寸。
 
+32 位元的程式也讀得到（遊戲內 overlay 仍然只支援 64 位元遊戲）。一個程式有兩個視窗、更新得差不多快時，GTG 讀前景的那一個。
+
 暖機、切換焦點，以及前景程式根本沒有在上屏的時候會顯示 `-` —— 閒置的程式沒有影格率。曲線上的暗色連接僅維持視覺連續，**不代表該段量到了 FPS**。
 
 ## 主機
@@ -327,6 +365,17 @@ Vulkan 與 OpenGL 不會產生 composition token，讀值是送出的影格率�
 
 **網路上傳了什麼。** 每台機器每秒送一個 UDP 封包給每台配對的主機，內容就是自己面板上顯示的東西 —— 每個項目的讀值與直條、保護狀態、名稱與版本 —— 以 AES-256-GCM 加密，收到後先驗證才讀內容。收到的東西都不能改變任何設定、功率限制或保護狀態，也不經過任何伺服器。只有產生配對碼的那台會在固定連接埠上接收，預設 **29480**（可在主機視窗改成 1024 到 65535），所以 Windows 防火牆的提示只可能出現在那一台。主機結束、登出或進入睡眠時會先告知，顯示為離線；十秒沒有消息則顯示為失聯，這算警示。
 
+### Host View
+
+主機項目最多只放得下四台。對它雙擊（鎖定的精簡 OSD 上的小卡、展開 OSD 的橫條或卡片都可以），同一個視窗會換成每台主機各一頁，所有配對的主機都看得到：
+
+- **連線**：在線、延遲、失聯或離線，持續了多久、位址，以及最後一次收到是什麼時候。
+- **評估**：那台主機對自己下的結論，例如保護待命、維持在安全功率、持續高負載、接近觸發溫度、只監看。GTG 照對方送來的理由顯示，不會自己拿數字再判斷一次。
+- **版本**：跟這台比是新是舊，以及它的更新來源有沒有更新的版本。
+- **讀值**：你的 OSD 上有哪些項目，就各畫一條長條。
+
+最上面可以前後翻頁，下面一排小方塊點一下就跳到那台，顏色就是那台的評估。失聯或離線的主機，頁面會留著最後收到的讀值，畫成灰色並標出收到的時間。按 `‹` 回到原本的畫面。
+
 ### 更新配對的主機
 
 主機視窗會列出每台主機的版本和它的更新進度，也可以要求某台更新到本機來源上的版本：
@@ -339,6 +388,49 @@ Vulkan 與 OpenGL 不會產生 composition token，讀值是送出的影格率�
 ### 主機記錄檔
 
 Tray 選單的 **輸出主機記錄檔**（預設關閉）會在診斷 log 旁邊寫 `GpuThermalGuard-hosts.log`：每五秒一行 JSON，內容是這台的主機狀態與每台配對主機的讀值，給同一台電腦上的其他程式讀。檔案上限 1 MiB，另外保留一個舊檔；裡面沒有位址、連接埠、金鑰或配對碼。
+
+## AI agent（MCP）
+
+GTG 旁邊的 `gtg-mcp.exe` 是一個 [Model Context Protocol](https://modelcontextprotocol.io) server。它由 agent 的 client 啟動，透過標準輸入輸出溝通，以一般權限執行，不開任何網路連接埠。它把 agent 的要求轉給正在執行的 GTG，准不准由 GTG 決定。
+
+一個實際的用途是替某個工作找出合適的功率上限：agent 試一個上限、跑一次工作、量它花了多少能量、時脈撐在哪裡，再互相比較。
+
+### 你允許什麼
+
+你沒開之前，全部都是關的。在 tray 圖示上按右鍵，選 **Agent 存取...**，勾選 agent 可以做的事：
+
+| 勾選 | 允許 | 要知道的事 |
+| --- | --- | --- |
+| **讀取** | 保護狀態與讀值、高負載的程式、配對主機、事件 | 回答裡會有程式名稱和你的主機名稱 |
+| **調整功率** | 試用一個工作功率上限 1 到 60 分鐘，或把它存下來，都限制在你設定的範圍內 | 試用時間到會自動回到已保存的上限；存下來的會一直有效，跟 **保存並套用** 一樣 |
+| **變更保護設定** | 安全功率、觸發溫度、Auto Restore | 保護可能因此變弱，例如觸發溫度被調高 |
+| **解除鎖定** | 過熱觸發之後，等顯示卡冷卻，按下 **Restore** | 驅動重置後的鎖定不行，只有你能解除 |
+
+- **勾選的事，以你的帳號執行的任何程式都做得到**，不只是 agent。GTG 只確認是哪個使用者在要求，分不出那是 agent 還是別的程式。
+- **Agent 不能替自己勾選**，主視窗不接受的設定，它也設不進去。
+- **保護照常運作，而且優先。** 試用期間過熱的話，試用立刻結束，顯示卡降到安全功率。
+- **每一次變更、每一次拒絕，都會寫進診斷 log。**
+- 全部不勾時，GTG 不會開任何通道。取消勾選並儲存就立刻關閉，進行中的試用也會結束。
+
+### 設定方式
+
+```powershell
+.\gtg-mcp.exe --setup
+```
+
+會印出安裝說明，裡面是你這台電腦上的實際路徑。同一份說明也在 GTG 寫在自己旁邊的 `gtg-mcp-README.md`，以及 **Agent 存取...** 裡的 **複製安裝說明**。把它交給你的 agent，或自己在 client 裡加一個 server：命令就是 `gtg-mcp.exe` 的完整路徑，不需要參數。GTG 不會去改任何 client 的設定。
+
+| 工具 | 做什麼 |
+| --- | --- |
+| `gtg_status` | 保護狀態、讀值、設定、你允許了什麼、進行中的試用 |
+| `gtg_top_apps`、`gtg_hosts`、`gtg_events` | 高負載的程式；配對主機和它們的讀值；觸發、變更與驅動事件 |
+| `gtg_measure` | 觀察顯示卡一段時間：能量、平均與最高功率、時脈，以及是什麼壓住了時脈。它自己讀顯示卡，不改任何東西，也不需要 GTG |
+| `gtg_try`、`gtg_apply` | 暫時試一個工作功率上限；把設定存下來 |
+| `gtg_revert`、`gtg_restore` | 結束試用，或還原 agent 改過的設定；解除鎖定 |
+
+沒有 MCP 的程式，也可以從命令列用同樣的工具：`gtg-mcp.exe --list`、`gtg-mcp.exe --json gtg_status`。
+
+Agent 介面是全新的功能。建議先只勾 **讀取**，有需要再開其他的。
 
 ## 主題
 
@@ -377,8 +469,8 @@ Tray 選單的 **輸出主機記錄檔**（預設關閉）會在診斷 log 旁�
 - **立即重新武裝**：自動恢復不會停止或放寬監控；重新過熱可立即再次觸發。
 - **保存事故證據**：歷史 telemetry、log、觸發次數與溫度歷史上的觸發標記、wall-time 與自動／手動 PNG snapshot。
 - **注入只在你決定時發生**：桌面 OSD 與 FPS 都不注入、不 hook。只有 overlay 會寫進遊戲，而且只寫進前景那個遊戲，只在你按下熱鍵時。
-- **Standalone 部署**：MSVC runtime 靜態連結，不需安裝程式、不需安裝 runtime。`GpuThermalGuard.exe` 只需要 Windows 系統 DLL 與 NVIDIA driver 的 `nvml.dll`；`gtg_overlay.dll` 只需要 Windows 系統 DLL。
-- **網路用得很少**：每天一次 HTTPS 檢查本 Repository 的 Release（可以關掉）；只有開啟主機功能時，才會以 UDP 連到你配對的機器。沒有遙測、不需要帳號，也沒有我們自己的伺服器。
+- **Standalone 部署**：MSVC runtime 靜態連結，不需安裝程式、不需安裝 runtime。`GpuThermalGuard.exe` 只需要 Windows 系統 DLL 與 NVIDIA driver 的 `nvml.dll`；`gtg_overlay.dll` 和 `gtg-mcp.exe` 只需要 Windows 系統 DLL。
+- **網路用得很少**：每天一次 HTTPS 檢查本 Repository 的 Release（可以關掉）；只有開啟主機功能時，才會以 UDP 連到你配對的機器；只有你選擇提供版本給其他 GTG 時，才會為你列出的位址開一個連接埠。沒有遙測、不需要帳號，也沒有我們自己的伺服器。
 
 ## 監控內容
 
@@ -395,6 +487,13 @@ Tray 選單的 **輸出主機記錄檔**（預設關閉）會在診斷 log 旁�
 - 精簡、不搶 focus 的 30 秒 always-on-top OSD，以及畫在 Direct3D 11／12 遊戲內的同一個面板
 - GPU、VRAM、CPU 或 RAM 高負載是哪個程式造成的
 - 區域網路上配對的其他 GTG（主機）
+- GPU 驅動回報給 Windows 的錯誤與重置
+
+### 沒有 NVIDIA GPU 時
+
+這時沒有東西可以保護，狀態列會直接說明。GPU 和 VRAM 用量改由 Windows 提供，讀的是自有記憶體最多的那張顯示卡；溫度則要驅動有回報才有。功率不顯示，因為 Windows 沒有以瓦特為單位的數字。內顯用的是系統記憶體，所以 VRAM 會算它用掉的全部，跟工作管理員的「GPU 記憶體」一樣。Details 和高負載程式也用同一張卡的資料。
+
+沒有資料來源的項目不會出現在 OSD 上，你的排列會留著。只有 Microsoft 基本顯示介面卡的虛擬機，看不到任何 GPU 項目。
 
 ## 保護流程
 
@@ -408,7 +507,32 @@ Tray 選單的 **輸出主機記錄檔**（預設關閉）會在診斷 log 旁�
 
 累計觸發總數會跨越重啟、人工／自動恢復與 **保存並套用** 持續保留。使用 **本輪觸發** 旁的 **重設** 開始新一輪測試，不會中斷保護或清除累計總數。
 
-**工作功率上限 (W)** 是運作時的功耗牆。**保存並套用** 會透過保護 worker，在安全條件允許時要求套用；不會強行把已鎖定或高溫中的 GPU 恢復到工作功率。啟動程式本身不會提交 Apply。未套用的編輯會讓按鈕變成橘色；請以目前功率限制與狀態欄確認驗證結果。
+**工作功率上限 (W)** 是運作時的功耗牆。**保存並套用** 會透過保護 worker，在安全條件允許時要求套用；不會強行把已鎖定或高溫中的 GPU 恢復到工作功率。未套用的編輯會讓按鈕變成橘色；請以目前功率限制與狀態欄確認驗證結果。
+
+啟動 GTG 不會調高功率上限。不過重新開機或驅動重置後，顯示卡可能回到它自己的預設值。所以每次啟動、或遙測中斷後恢復，保護進入待命時，GTG 會拿顯示卡跟你保存的 **工作功率上限** 比一次，比較高就降到這個上限。1.3.17 以前，顯示卡會停在預設值，直到你按下套用。
+
+### 驅動重置之後
+
+溫度不是唯一的警訊。GPU 驅動被重置（TDR）之後，Windows 常常還能再跑一陣子才開始不穩。GTG 最初那台工作站記錄到的四次重置，到重新開機或當機為止，最短也有三分鐘。只要有人提醒，就來得及存檔。
+
+GTG 會聽 Windows System log 裡 GPU 驅動回報的事件。它等 log 自己發出的訊號，不輪詢。
+
+| Windows 記錄到 | GTG 會做什麼 |
+| --- | --- |
+| 驅動被重置 | 跳出警示，設成安全功率，並維持到你恢復正常功率為止 |
+| 驅動回報錯誤，但沒有重置 | 跳出警示；功率上限不變 |
+
+警示是一個視窗，不是系統通知。它在最上層，不搶焦點，響一聲，一直留到你按 **知道了**。遇到重置時，它只說三件事：存檔並備份、停掉 GPU 工作、重新啟動 Windows。請選 **重新啟動**，不要選 **關機**，因為開著快速啟動時，關機會保留驅動當時的狀態。重新開機後，同一筆紀錄會再出現，列出該先檢查什麼，還有一個按鈕可以打開事件檢視器，直接看那幾筆事件。Tray 選單的 **上次驅動事件...** 隨時可以再叫出來。
+
+重新開機後，GTG 仍然記得這次鎖定，一啟動就先設成安全功率。**Auto Restore** 不會解除它。等顯示卡冷卻，從 tray 選單選 **恢復正常功率...** 才會解除。
+
+它做不到的事：
+
+- **它擋不住它回報的那次重置。** 重置之後驅動可能沒有回應，這時警示會寫明安全功率還沒確認，GTG 會繼續試。
+- **安全功率要低於工作功率上限才有用。** 沒有這樣設定的話，重置時只示警。
+- **它不會確認是哪張 GPU 被重置。** Windows 有一種通用的顯示驅動重置紀錄（`Display` 事件 4101），不管講的是哪個驅動，GTG 都算數。所以電腦裡如果還有 AMD 或 Intel 的顯示晶片，它們重置時，NVIDIA 卡也會被降到安全功率。裝了兩張 NVIDIA 卡時，任何一張重置，都會讓 GTG 保護的那張降功率。手動恢復就能解除。
+- **這個警示目前還不能關掉。** 相隔不到一分鐘的回報只算一次，但驅動常常記錄錯誤的機器，還是會常常看到它。
+- 功率上限由 GTG Service 控制時，只示警，不降功率。獨佔全螢幕的遊戲會蓋住這個視窗，但聲音還是聽得到。
 
 ### 首次執行：先只監控，直到你自己決定
 
@@ -437,15 +561,16 @@ GTG 啟動兩分鐘後檢查一次本 Repository 在 GitHub 上的 Release，之
 3. 交給編譯在 EXE 裡的一小段 PowerShell 腳本，然後結束自己；腳本替換檔案、啟動新版，保護因此暫停幾秒；
 4. 新版沒有正常啟動，就換回原本的版本。
 
-用 no-overlay 套件安裝的，更新後仍然沒有 `gtg_overlay.dll`。Tray 選單另有 **檢查更新**、**從來源重新安裝 <版本>...** 與 **取消更新**。
+用 no-overlay 套件安裝的，更新後仍然沒有 `gtg_overlay.dll`。兩種套件的 `gtg-mcp.exe` 都會跟著 GTG 一起更新；agent 的 client 若正開著它，會繼續用舊的，重新連線後才換成新的。Tray 選單另有 **檢查更新**、**從來源重新安裝 <版本>...** 與 **取消更新**。
 
 **更新信任的是什麼。** 從 1.2.6 起，Release 用專案自己的憑證簽章，就是 [`tools/update/public-release-signer.cer`](tools/update/public-release-signer.cer)。它的 SHA-256 編在 GTG 裡：沒有設定自己的簽章釘選時，從 GitHub 更新的每個檔案，都要帶著這張憑證的有效簽章才會安裝。每個檔案也都要符合該 Release 自己清單裡的 SHA-256；下載走 HTTPS，憑證與撤銷狀態由 Windows 檢查，重新導向只接受 GitHub 自己的主機。這張憑證是自簽的，不是憑證機構發的，所以 Windows 會顯示未知的發行者。這個簽章是給 GTG 的 updater 檢查用的，不是 Windows 替我們擔保的身分。這些檔案跟 ZIP 一樣有 build-provenance attestation。
 
 Tray 選單的 **更新設定...** 可以調整整台電腦的設定：
 
-- **更新來源。** 留空就是 GitHub。填入 `\\server\share\GTG` 這樣的 UNC 路徑，就改用區域網路上的共用資料夾；`tools/update/publish-update.ps1` 可以把建置好的版本發佈上去。GTG 以系統管理員身分執行，看不到對應的磁碟機代號，所以必須是 UNC 路徑。
+- **更新來源。** 留空就是 GitHub。填入 `\\server\share\GTG` 這樣的 UNC 路徑，就改用區域網路上的共用資料夾；`tools/update/publish-update.ps1` 可以把建置好的版本發佈上去。GTG 以系統管理員身分執行，看不到對應的磁碟機代號，所以共用資料夾必須填 UNC 路徑。也可以填另一台 GTG 的位址 `http://192.168.0.x`，直接從那台更新：只接受私有 IPv4 位址，沒寫連接埠就是 TCP 29481。
+- **提供這台的版本。** 讓你列出的私有位址或範圍裡的 GTG，下載這台正在執行的版本，給不該連到網際網路或共用資料夾的機器用。預設關閉；清單是空的就誰都不給。GTG 不會改防火牆。自己建置的版本沒有簽章，其他 GTG 會拒絕。
 - **自動檢查更新。** 取消勾選後，只有你按 **檢查更新** 時才會檢查。
-- **簽章釘選。** 程式碼簽章憑證的 SHA-256。設定後，不論來源，只安裝由那張憑證簽署的檔案；從 GitHub 更新時，它取代專案自己的憑證。這是給自己簽署版本的共用資料夾用的。
+- **簽章釘選。** 程式碼簽章憑證的 SHA-256。設定後，不論來源，只安裝由那張憑證簽署的檔案；從 GitHub 更新時，它取代專案自己的憑證。這是給自己簽署版本的共用資料夾用的。來源是另一台 GTG 時一定有釘選，你沒設就用專案自己的憑證，而且不會裝比較舊的版本。
 
 安裝了 GTG Service（更新還不會替換 service）、Smart App Control 開著（它會擋下新版，連退回舊版也會被擋），或 GTG 是從網路資料夾執行時，GTG 都不會更新。配對的主機可以從主機視窗更新（[更新配對的主機](#更新配對的主機)）。
 
@@ -463,7 +588,7 @@ HKCU\SOFTWARE\GpuThermalGuard\UiLanguage
 HKLM\SOFTWARE\GpuThermalGuard
 ```
 
-更新設定屬於整台電腦，放在 `HKLM\SOFTWARE\GpuThermalGuard\Update`，所以只有系統管理員能改變 GTG 從哪裡更新。
+更新設定屬於整台電腦，放在 `HKLM\SOFTWARE\GpuThermalGuard\Update`，所以只有系統管理員能改變 GTG 從哪裡更新。Agent 可以做什麼也是這樣保存，放在 `HKLM\SOFTWARE\GpuThermalGuard\Agent`。
 
 程式需要系統管理員權限，因為修改 NVIDIA power limit 與寫入機器層級保護設定都需要 elevation。版本號顯示在主視窗的標題列。
 
@@ -476,7 +601,7 @@ HKLM\SOFTWARE\GpuThermalGuard
 .\GpuThermalGuard.exe --tray
 ```
 
-預設／Tray 啟動會由不載入 NVML 的 supervisor 管理監控子程序，兩者使用同一支 EXE。子程序異常失敗後會採退避重試與保守的恢復檢查；使用者明確 Exit 則結束程式。這可縮短中斷，但無法保證驅動故障期間完全沒有保護空窗；不需要另外安裝 supervisor service。遊戲掛著 overlay 時，會多一個 overlay helper 行程，遊戲結束它就結束。
+預設／Tray 啟動會由不載入 NVML 的 supervisor 管理監控子程序，兩者使用同一支 EXE。子程序異常失敗後會採退避重試與保守的恢復檢查；使用者明確 Exit 則結束程式。這可縮短中斷，但無法保證驅動故障期間完全沒有保護空窗；不需要另外安裝 supervisor service。遊戲掛著 overlay 時，會多一個 overlay helper 行程，遊戲結束它就結束。`gtg-mcp.exe` 由 agent 的 client 啟動和結束，跟 GTG 無關。
 
 同一支 EXE 也包含 SCM service entry point：
 
@@ -507,10 +632,11 @@ ctest --preset windows-x64-release --output-on-failure
 ```text
 out\build\windows-x64-release\GpuThermalGuard.exe
 out\build\windows-x64-release\gtg_overlay.dll
+out\build\windows-x64-release\gtg-mcp.exe
 out\build\windows-x64-release\GpuThermalGuardProbe.exe
 ```
 
-加上 `-DGTG_FEATURE_OVERLAY=OFF` 可建置不含 overlay 的版本，不需要 vcpkg 與 Splice。加上 `-DGTG_FEATURE_UPDATE=OFF` 則建置不含更新功能的版本。`GpuThermalGuardProbe.exe` 是開發用工具，只從原始碼建置，不放進下載檔；它完全唯讀，不會呼叫任何 NVML setter。
+加上 `-DGTG_FEATURE_OVERLAY=OFF` 可建置不含 overlay 的版本，不需要 vcpkg 與 Splice。加上 `-DGTG_FEATURE_UPDATE=OFF` 則建置不含更新功能的版本。`-DGTG_FEATURE_MCP=OFF` 不含 agent 介面，preset 預設打開它。`GTG_FEATURE_CKP` 是關的，它用來顯示一個沒有公開的私人程式的工作。`GpuThermalGuardProbe.exe` 是開發用工具，只從原始碼建置，不放進下載檔；它完全唯讀，不會呼叫任何 NVML setter。
 
 ## Log 與 Snapshot
 
@@ -551,13 +677,16 @@ GTG 維持本機、standalone 設計。獨立 collector 把 GTG log 當作其中
 - 無法保證攔截所有 TDR、driver reset、感測器突然失效或硬體故障。
 - 遊戲內 overlay 只支援原生 64 位元的 Direct3D 11 與 12 遊戲；不支援 Vulkan、OpenGL、Direct3D 9、32 位元遊戲與 HDR。有 anti-cheat 的遊戲可能拒絕它。
 - 主機功能只在同一個區域網路、透過 IPv4 運作。
+- 驅動重置的處理，是用記錄下來的事件測試的，GTG 還沒有帶著這個功能遇過真正的重置。它分不出來的情況，以及警示不能關掉這件事，寫在[驅動重置之後](#驅動重置之後)。
+- Agent 介面是新功能。改功率的部分是對著模擬的顯示卡測試的，在真卡上只用過讀取；還沒有 agent 用它改過真卡的功率。
+- 沒有 NVIDIA GPU 時的讀值，目前只在 Intel 內顯上核對過，還沒有在 AMD 或 Intel 的獨立顯示卡上試過。
 - 安裝了 GTG Service 或 Smart App Control 開著時不會更新。
 - Release 用專案自己的憑證簽章，不是憑證機構發的，所以 Windows 會顯示未知的發行者。
 - 安全功率與觸發溫度必須依實際硬體審慎設定。
 
 ## 發佈完整性
 
-Release 由 tag 驅動。Workflow 會驗證版本一致性、在 GitHub Actions 建置與測試、產生 `SHA256SUMS.txt`，並為兩個套件與更新用的檔案都發佈 build-provenance attestation。EXE 與 overlay DLL 會先用專案自己的憑證簽章、驗證，再封裝；沒有簽章就不發佈。1.2.5 以前的版本沒有簽章。Release Notes 取自 [CHANGELOG.md](CHANGELOG.md)。
+Release 由 tag 驅動。Workflow 會驗證版本一致性、在 GitHub Actions 建置與測試、產生 `SHA256SUMS.txt`，並為兩個套件與更新用的檔案都發佈 build-provenance attestation。程式與 overlay DLL 會先用專案自己的憑證簽章、驗證，再封裝；沒有簽章就不發佈。1.2.5 以前的版本沒有簽章。Release Notes 取自 [CHANGELOG.md](CHANGELOG.md)。
 
 下載 Release 壓縮檔後，可驗證該檔案是否確實由本 Repository 的 GitHub Actions workflow 產生：
 

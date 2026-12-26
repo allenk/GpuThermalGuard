@@ -66,6 +66,8 @@
 #define IDC_SHOW_TOP_APP                1065
 #define IDC_HOSTS                       1066
 #define IDC_OSD_CARD                    1067
+#define IDC_OSD_OPACITY_LABEL           1068
+#define IDC_OSD_OPACITY                 1069
 #define IDC_HOSTS_ENABLED               1070
 #define IDC_HOSTS_NAME_LABEL            1071
 #define IDC_HOSTS_NAME                  1072
@@ -97,3 +99,5 @@
 #define IDM_TRAY_DEEP_MEMORY_CLEAN      40008
 #define IDM_TRAY_HOSTS                  40009
 #define IDM_TRAY_HOSTS_LOG              40010
+#define IDM_TRAY_RESTORE_POWER          40011
+#define IDM_TRAY_DRIVER_EVENT           40012

@@ -14,14 +14,22 @@
 # The no-overlay variant is the overlay build's executable without
 # gtg_overlay.dll unless a separate build is given, as in the release packages.
 #
+# gtg-mcp.exe, the program agents start, is in both variants when the build has
+# it.
+#
+# GTG and what is beside it are of one version, checked before anything is
+# written: every file's version resource is the version published, and no file
+# that the source's current release has may be missing from the build, which
+# would leave the old one beside the new GTG.
+#
 # A certificate given here is the publisher's own: machines that pin its
 # SHA-256 install only what it signed. Keep a key that machines pin out of any
 # build service that signs something else.
 #
 #   publish-update.ps1 -Source \\host\share\GTG -Secrets <folder with codesign.*>
-#   publish-update.ps1 -Source ... -Secrets ... -Root   # also replace the files
-#                                                       # at the source root, for
-#                                                       # installing by hand
+#                                       # also replaces the files at the source's
+#                                       # root, for installing by hand
+#   publish-update.ps1 -Source ... -Secrets ... -NoRoot   # leaves those alone
 #   publish-update.ps1 -ReleaseAssets <folder> -Unsigned  # a GitHub release's files
 param(
     [string]$Source,
@@ -30,14 +38,17 @@ param(
     # codesign.pfx, codesign.cer and codesign.env (password and thumbprint).
     [string]$Secrets,
     [switch]$Unsigned,
-    # The overlay build: GpuThermalGuard.exe and gtg_overlay.dll.
+    # The overlay build: GpuThermalGuard.exe, gtg_overlay.dll and, if built,
+    # gtg-mcp.exe.
     [string]$Build = (Join-Path $PSScriptRoot '..\..\out\build\windows-x64-release'),
     # Optional: a build without the overlay, published as the no-overlay variant.
     [string]$NoOverlayBuild,
     [string]$Version,
     [string]$Notes = '',
     [int]$Keep = 3,
+    # The root's files are replaced unless told not to.
     [switch]$Root,
+    [switch]$NoRoot,
     # For tests: a certificate in memory instead of -Secrets, and a local folder
     # as the source.
     [Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
@@ -98,9 +109,30 @@ function Import-Signing([string]$dir) {
     return @{ Certificate = $certificate; Pin = (Get-Sha256 $public.RawData) }
 }
 
+# The version in a file's resource; 0.0.0.0 without one.
+function Get-FileVersion([string]$path) {
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+    return '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+}
+
+# A program that runs from this file, or anything else that will not let go of
+# it, keeps it from being replaced.
+function Test-Replaceable([string]$path) {
+    if (-not [IO.File]::Exists($path)) { return $true }
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        try {
+            ([IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, $share)).Dispose()
+            return $true
+        } catch { Start-Sleep -Milliseconds 100 }
+    }
+    return $false
+}
+
 if ([string]::IsNullOrEmpty($Source) -eq [string]::IsNullOrEmpty($ReleaseAssets)) { throw 'pass -Source or -ReleaseAssets' }
 if ($Source -and -not $AllowLocal -and -not $Source.StartsWith('\\')) { throw 'the source is a UNC path: an elevated GTG does not see mapped drives' }
 if ($ReleaseAssets -and $Root) { throw '-Root is for a source' }
+if ($Root -and $NoRoot) { throw 'pass -Root or -NoRoot, not both' }
 if ($ReleaseAssets -and $NoOverlayBuild) { throw 'a release has one executable: no separate no-overlay build' }
 # A release's files are uploaded as they are found: start from nothing.
 if ($ReleaseAssets -and (Test-Path -LiteralPath $ReleaseAssets) -and
@@ -117,6 +149,8 @@ $builds = [ordered]@{ 'overlay' = [IO.Path]::GetFullPath($Build) }
 if ($NoOverlayBuild) { $builds['no-overlay'] = [IO.Path]::GetFullPath($NoOverlayBuild) }
 $flat = [bool]$ReleaseAssets
 $entry = 'GpuThermalGuard.exe'
+$overlayDll = 'gtg_overlay.dll'
+$agent = 'gtg-mcp.exe'
 $signing = if ($Unsigned) { $null }
     elseif ($Certificate) { @{ Certificate = $Certificate; Pin = (Get-Sha256 $Certificate.RawData); Borrowed = $true } }
     else { Import-Signing $Secrets }
@@ -129,10 +163,13 @@ try {
         $dir = Join-Path $stage $variant
         New-Item -ItemType Directory -Path $dir | Out-Null
         $names = @($entry)
-        if ($variant -eq 'overlay') { $names += 'gtg_overlay.dll' }
+        if ($variant -eq 'overlay') { $names += $overlayDll }
+        if (Test-Path -LiteralPath (Join-Path $builds[$variant] $agent)) { $names += $agent }
         foreach ($name in $names) {
             $from = Join-Path $builds[$variant] $name
             if (-not (Test-Path -LiteralPath $from)) { throw "$variant build has no $name ($from)" }
+            $is = Get-FileVersion $from
+            if ($is -ne "$Version.0") { throw "$name is version $is, not $Version.0; nothing was published" }
             # Bytes, never CopyFile: CopyFile carries a Zone.Identifier stream along.
             [IO.File]::WriteAllBytes((Join-Path $dir $name), [IO.File]::ReadAllBytes($from))
         }
@@ -156,13 +193,37 @@ try {
         }
     }
 
-    # Without a build of its own, no-overlay is the overlay build's signed
-    # executable: the no-overlay package is that executable without the DLL.
+    # Without a build of its own, no-overlay is the overlay build's signed files:
+    # the no-overlay package is those without the DLL.
     if (-not $sets.Contains('no-overlay')) {
         $dir = Join-Path $stage 'no-overlay'
         New-Item -ItemType Directory -Path $dir | Out-Null
-        [IO.File]::WriteAllBytes((Join-Path $dir $entry), [IO.File]::ReadAllBytes((Join-Path $sets['overlay'].dir $entry)))
-        $sets['no-overlay'] = @{ dir = $dir; names = @($entry) }
+        $names = @($sets['overlay'].names | Where-Object { $_ -ne $overlayDll })
+        foreach ($name in $names) {
+            [IO.File]::WriteAllBytes((Join-Path $dir $name), [IO.File]::ReadAllBytes((Join-Path $sets['overlay'].dir $name)))
+        }
+        $sets['no-overlay'] = @{ dir = $dir; names = $names }
+    }
+
+    # What the source has now, before anything there is touched.
+    if (-not $flat) {
+        $published = Join-Path $Source 'gtg-update.json'
+        if (Test-Path -LiteralPath $published) {
+            $before = [IO.File]::ReadAllText($published) | ConvertFrom-Json
+            foreach ($variant in $sets.Keys) {
+                $missing = @($before.variants.$variant.files.name | Where-Object { $_ -and $sets[$variant].names -notcontains $_ })
+                if ($missing) {
+                    throw "the $variant build has no $($missing -join ', '), which release $($before.version) has; nothing was published"
+                }
+            }
+        }
+        if (-not $NoRoot) {
+            foreach ($name in $sets['overlay'].names) {
+                if (-not (Test-Replaceable (Join-Path $Source $name))) {
+                    throw "$name at the root of the source is in use and cannot be replaced; nothing was published"
+                }
+            }
+        }
     }
 
     # 2. Hash after signing: a signature changes the file's SHA-256.
@@ -226,8 +287,8 @@ try {
     $json = $manifest | ConvertTo-Json -Depth 6
     Write-Atomic (Join-Path $Source 'gtg-update.json') ([Text.UTF8Encoding]::new($false).GetBytes($json))
 
-    # For installing by hand: the overlay build at the root, as before.
-    if ($Root) {
+    # For installing by hand: the overlay build at the root.
+    if (-not $NoRoot) {
         foreach ($name in $sets['overlay'].names) {
             Write-Atomic (Join-Path $Source $name) ([IO.File]::ReadAllBytes((Join-Path $sets['overlay'].dir $name)))
         }

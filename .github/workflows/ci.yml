@@ -50,7 +50,7 @@ jobs:
         run: >-
           cmake -S . -B out/build/ci -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
           "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-          -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          -DVCPKG_TARGET_TRIPLET=x64-windows-static -DGTG_FEATURE_MCP=ON
 
       - name: Build
         shell: pwsh
@@ -63,6 +63,6 @@ jobs:
       - name: Verify outputs
         shell: pwsh
         run: |
-          foreach ($file in @('GpuThermalGuard.exe', 'GpuThermalGuardProbe.exe', 'gtg_overlay.dll')) {
+          foreach ($file in @('GpuThermalGuard.exe', 'GpuThermalGuardProbe.exe', 'gtg_overlay.dll', 'gtg-mcp.exe')) {
             if (-not (Test-Path "out/build/ci/Release/$file")) { throw "$file missing." }
           }

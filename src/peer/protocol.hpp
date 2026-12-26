@@ -10,6 +10,9 @@
 #include <span>
 #include <string>
 #include <string_view>
+#ifdef GTG_FEATURE_CKP
+#include <vector>
+#endif
 
 #ifdef GTG_FEATURE_UPDATE
 #include "update/hosts_wire.hpp"
@@ -40,6 +43,11 @@
 // release its own source names. The link seals and opens their bodies without
 // reading them; a GTG without them drops both types as not its own.
 #endif
+#ifdef GTG_FEATURE_CKP
+//
+// With cmdkeeper's jobs read, one more sealed type says which of them loads
+// the sender (Work, below). A GTG without it drops the type as not its own.
+#endif
 namespace gtg::peer {
 
 inline constexpr std::uint8_t kProtocolVersion = 1;
@@ -53,18 +61,19 @@ inline constexpr std::size_t kCodeIdBytes = 4;
 // The sender's name, UTF-8. 48 bytes is 48 Latin letters or 16 CJK ones.
 inline constexpr std::size_t kNameBytes = 48;
 
-#ifdef GTG_FEATURE_UPDATE
 enum class Type : std::uint8_t {
     PairRequest = 1,
     PairAccept = 2,
     State = 3,
     Goodbye = 4,
+#ifdef GTG_FEATURE_UPDATE
     UpdateStatus = 5,
     UpdateTrigger = 6,
-};
-#else
-enum class Type : std::uint8_t { PairRequest = 1, PairAccept = 2, State = 3, Goodbye = 4 };
 #endif
+#ifdef GTG_FEATURE_CKP
+    Work = 7,
+#endif
+};
 
 inline constexpr std::size_t kPrefixBytes = 2 + 1 + 1 + kIdBytes;
 inline constexpr std::size_t kSealedHeaderBytes = kPrefixBytes + kSaltBytes + 8 + 8;
@@ -96,7 +105,9 @@ struct RecordState {
     std::optional<float> level;   // 0 to 1
     std::optional<float> tick;    // 0 to 1
     bool raised{};
-    bool alarm{};                 // FPS far from steady (drawn white)
+    // FPS far from steady. Only senders up to 1.3.9 set it; later ones never
+    // do, and the Host View ignores it from any sender.
+    bool alarm{};
     std::optional<float> value;   // the reading in its unit: C, W, %, fps, bytes/s
     std::optional<float> value2;  // Network only: sent bytes/s (value is received)
 
@@ -127,10 +138,19 @@ inline constexpr std::size_t kUpdateStatusBytes =
     kSealedHeaderBytes + update::hosts::kStatusBodyBytes + kTagBytes;
 inline constexpr std::size_t kUpdateTriggerBytes =
     kSealedHeaderBytes + update::hosts::kTriggerBodyBytes + kTagBytes;
-// OpenSealed opens every body into a buffer the size of a state's.
-static_assert(update::hosts::kStatusBodyBytes <= kStateBodyBytes &&
-              update::hosts::kTriggerBodyBytes <= kStateBodyBytes);
+static_assert(kUpdateStatusBytes <= kMaxDatagramBytes && kUpdateTriggerBytes <= kMaxDatagramBytes);
 #endif
+#ifdef GTG_FEATURE_CKP
+// Work: a count, then four entries of records, state and title.
+inline constexpr std::size_t kWorkEntries = 4;
+inline constexpr std::size_t kWorkEntryBytes = 1 + 1 + 2 + kNameBytes;
+inline constexpr std::size_t kWorkBodyBytes = 4 + kWorkEntries * kWorkEntryBytes;
+inline constexpr std::size_t kWorkBytes = kSealedHeaderBytes + kWorkBodyBytes + kTagBytes;
+static_assert(kWorkBodyBytes == 212 && kWorkBytes == 272 && kWorkBytes <= kMaxDatagramBytes);
+#endif
+// The largest body a sealed datagram can carry: what OpenSealed opens into.
+inline constexpr std::size_t kMaxSealedBodyBytes =
+    kMaxDatagramBytes - kSealedHeaderBytes - kTagBytes;
 
 namespace record_flags {
 inline constexpr std::uint8_t kLevel = 1u << 0;
@@ -161,8 +181,32 @@ inline constexpr std::uint8_t kStateFlagStale = 1u << 0;
         case Type::UpdateTrigger:
             return kUpdateTriggerBytes;
 #endif
+#ifdef GTG_FEATURE_CKP
+        case Type::Work:
+            return kWorkBytes;
+#endif
     }
     return 0;
+}
+
+// Whether `type` is sealed: everything after pairing.
+[[nodiscard]] constexpr bool Sealed(const Type type) noexcept {
+    switch (type) {
+        case Type::PairRequest:
+        case Type::PairAccept:
+            return false;
+        case Type::State:
+        case Type::Goodbye:
+#ifdef GTG_FEATURE_UPDATE
+        case Type::UpdateStatus:
+        case Type::UpdateTrigger:
+#endif
+#ifdef GTG_FEATURE_CKP
+        case Type::Work:
+#endif
+            return true;
+    }
+    return false;
 }
 
 static_assert(kStateBytes <= kMaxDatagramBytes && kPairAcceptBytes <= kMaxDatagramBytes &&
@@ -449,14 +493,7 @@ inline void WritePrefix(wire::Writer& writer, const Type type,
 [[nodiscard]] inline std::optional<SealedHeader> ReadSealedHeader(
     const std::span<const std::uint8_t> datagram) {
     const auto prefix = ReadPrefix(datagram);
-#ifdef GTG_FEATURE_UPDATE
-    if (!prefix || (prefix->type != Type::State && prefix->type != Type::Goodbye &&
-                    prefix->type != Type::UpdateStatus && prefix->type != Type::UpdateTrigger)) {
-#else
-    if (!prefix || (prefix->type != Type::State && prefix->type != Type::Goodbye)) {
-#endif
-        return std::nullopt;
-    }
+    if (!prefix || !Sealed(prefix->type)) return std::nullopt;
     wire::Reader reader(datagram.subspan(kPrefixBytes));
     SealedHeader header;
     header.type = prefix->type;
@@ -705,5 +742,108 @@ struct Range {
     if (!reader.Ok() || !reader.AtEnd()) return std::nullopt;
     return state;
 }
+
+#ifdef GTG_FEATURE_CKP
+// --- Work: which supervised job loads the sender ---------------------------
+//
+// Sent by a host while a job that cmdkeeper supervises on it is the dominant
+// consumer of a record its own rules raise, right after its state; and three
+// more times, empty, once it names none. Only the job's title crosses -- never
+// its id, command line, directory, pid or groups. The receiver shows an entry
+// only while the host's state shows those records raised.
+//
+//   count | 3 zeros | 4 x (records | state | 2 zeros | title, the name field)
+//
+// The entries past the count are zeros. Anything else refuses the datagram.
+
+// A job's state while it is live, as cmdkeeper names it. Zero is not one.
+enum class WorkState : std::uint8_t {
+    Starting = 1,
+    Running = 2,
+    Ready = 3,
+    Stopping = 4,
+    Detected = 5,
+};
+inline constexpr std::uint8_t kWorkStateLast = 5;
+
+[[nodiscard]] constexpr std::uint8_t WorkBit(const Record record) noexcept {
+    return static_cast<std::uint8_t>(1u << static_cast<unsigned>(record));
+}
+
+// The records a job can be named for: those GTG names apps for.
+inline constexpr std::uint8_t kWorkRecords =
+    WorkBit(Record::Vram) | WorkBit(Record::Gpu) | WorkBit(Record::Cpu) | WorkBit(Record::Ram);
+
+struct WorkEntry {
+    std::uint8_t records{};  // WorkBit() flags
+    WorkState state{WorkState::Running};
+    std::wstring title;
+
+    friend bool operator==(const WorkEntry&, const WorkEntry&) = default;
+};
+
+struct HostWork {
+    std::vector<WorkEntry> entries;  // at most kWorkEntries
+
+    friend bool operator==(const HostWork&, const HostWork&) = default;
+};
+
+// The work body, before sealing. An entry the receiver would refuse -- no
+// record it can be named for, a state that is not live, a title that cleans to
+// nothing -- is left out, and entries past kWorkEntries are dropped, so a GTG
+// never sends a datagram another GTG refuses.
+[[nodiscard]] inline std::array<std::uint8_t, kWorkBodyBytes> WriteWorkBody(const HostWork& work) {
+    std::array<std::uint8_t, kWorkBodyBytes> bytes{};
+    std::vector<const WorkEntry*> kept;
+    for (const WorkEntry& entry : work.entries) {
+        if (kept.size() == kWorkEntries) break;
+        const auto state = static_cast<std::uint8_t>(entry.state);
+        if ((entry.records & kWorkRecords) == 0 || state == 0 || state > kWorkStateLast) continue;
+        if (CleanName(entry.title).empty()) continue;
+        kept.push_back(&entry);
+    }
+    wire::Writer writer(bytes);
+    writer.U8(static_cast<std::uint8_t>(kept.size()));
+    writer.Zeros(3);
+    for (const WorkEntry* entry : kept) {
+        writer.U8(static_cast<std::uint8_t>(entry->records & kWorkRecords));
+        writer.U8(static_cast<std::uint8_t>(entry->state));
+        writer.Zeros(2);
+        writer.Bytes(NameField(entry->title));
+    }
+    return bytes;
+}
+
+// A decrypted work body, every field checked. Nothing if any is wrong.
+[[nodiscard]] inline std::optional<HostWork> ReadWorkBody(
+    const std::span<const std::uint8_t> body) {
+    if (body.size() != kWorkBodyBytes) return std::nullopt;
+    wire::Reader reader(body);
+    const std::uint8_t count = reader.U8();
+    if (count > kWorkEntries) return std::nullopt;
+    reader.Zeros(3);
+    HostWork work;
+    for (std::size_t i = 0; i < kWorkEntries; ++i) {
+        const std::uint8_t records = reader.U8();
+        const std::uint8_t state = reader.U8();
+        reader.Zeros(2);
+        const auto field = reader.Bytes<kNameBytes>();
+        if (i >= count) {
+            if (records != 0 || state != 0) return std::nullopt;
+            for (const std::uint8_t byte : field) {
+                if (byte != 0) return std::nullopt;
+            }
+            continue;
+        }
+        if (records == 0 || (records & ~kWorkRecords) != 0) return std::nullopt;
+        if (state == 0 || state > kWorkStateLast) return std::nullopt;
+        const auto title = ReadNameField(field);
+        if (!title || title->empty()) return std::nullopt;
+        work.entries.push_back({records, static_cast<WorkState>(state), *title});
+    }
+    if (!reader.Ok() || !reader.AtEnd()) return std::nullopt;
+    return work;
+}
+#endif
 
 }  // namespace gtg::peer

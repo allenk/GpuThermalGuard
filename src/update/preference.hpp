@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "update/digest.hpp"
+#include "update/host_address.hpp"
 
 // The updater's settings, in HKLM\SOFTWARE\GpuThermalGuard\Update: a machine
 // setting that only Administrators and SYSTEM can write. A source a non-admin
@@ -14,7 +15,8 @@
 namespace gtg::update {
 
 struct UpdatePreference {
-    // The UNC folder updates come from; empty: GTG's public releases on GitHub.
+    // The UNC folder or the GTG address (http://<private IPv4>[:port]) updates
+    // come from; empty: GTG's public releases on GitHub.
     std::wstring source;
     // A stored source that cannot be used: no update activity at all, rather
     // than updates from somewhere the administrator did not choose.
@@ -41,6 +43,19 @@ struct UpdatePreference {
     // The last requests acted on, oldest first: a repeat or a replay of one is
     // not answered again, also by the build its update starts.
     std::vector<std::uint64_t> recent_triggers;
+    // This GTG offers the build it runs to the addresses on its allow list,
+    // for machines that name it as their source. Absent means off.
+    bool serve{};
+    // Who may download it: private addresses and ranges. Empty is nobody.
+    std::vector<Ipv4Range> serve_allow;
+    // The stored entries as they are, joined with ", ", for the dialog to show
+    // a list it cannot use.
+    std::wstring serve_allow_text;
+    std::uint16_t serve_port{kServePort};
+    // Why the stored serving settings cannot be used (an entry that is not a
+    // private address or range, a port out of range); nothing is served then.
+    // Empty when they can.
+    std::wstring serve_problem;
 };
 
 struct StoredSource {
@@ -67,5 +82,8 @@ struct StoredSource {
 [[nodiscard]] bool SavePendingTrigger(std::uint64_t trigger, std::wstring& error);
 [[nodiscard]] bool SaveRecentTriggers(const std::vector<std::uint64_t>& triggers,
                                       std::wstring& error);
+[[nodiscard]] bool SaveServe(bool on, std::wstring& error);
+// One entry per string; an empty list removes the value.
+[[nodiscard]] bool SaveServeAllow(const std::vector<Ipv4Range>& ranges, std::wstring& error);
 
 }  // namespace gtg::update

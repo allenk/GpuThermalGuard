@@ -105,6 +105,16 @@ function Undo-Swap {
     $done.Clear()
 }
 
+# What updates leave beside a file they installed: .old while a program still
+# ran it, .bad after a rollback. Nothing else in the folder is GTG's to delete.
+function Remove-Leftovers([string]$name) {
+    $ours = '^' + [regex]::Escape($name) + '\.(old|old-[0-9]+|bad-[0-9]+)$'
+    foreach ($path in [IO.Directory]::GetFiles($install)) {
+        if ([IO.Path]::GetFileName($path) -notmatch $ours) { continue }
+        try { [IO.File]::Delete($path) } catch { Log "kept $($path): still in use" }
+    }
+}
+
 $script:phase = 'loading'
 $script:recovering = $false
 $script:started = $null
@@ -213,11 +223,7 @@ Log "installed $($done.Count) files"
 $script:phase = 'starting'
 if (Start-Build 'the new build') {
     $script:phase = 'done'
-    foreach ($step in $done) {
-        if ($step.old) {
-            try { [IO.File]::Delete($step.old) } catch { Log "kept $($step.old): still in use" }
-        }
-    }
+    foreach ($file in $payload) { Remove-Leftovers $file.name }
     Finish 'updated' 'ready' $planData.new
 }
 $script:phase = 'rolling_back'

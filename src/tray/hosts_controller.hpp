@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -10,6 +11,7 @@
 #include "peer/store.hpp"
 #include "settings/settings.hpp"
 #include "tray/hosts_bridge.hpp"
+#include "tray/osd_host_view.hpp"
 
 // Hosts on the Tray's side: the link's lifetime, its settings, and the table
 // the dashboard and the dialog read. Everything here runs on the UI thread;
@@ -45,7 +47,12 @@ public:
                 link_.Publish(hosts::Build(make()));
                 last_publish_ms_ = now_ms;
             }
-            if (auto table = link_.TryRead()) table_ = std::move(table);
+            if (auto table = link_.TryRead()) {
+                table_ = std::move(table);
+                table_read_at_ =
+                    std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now());
+                sessions_.Observe(*table_, now_ms, LocalClockMs());
+            }
         }
         LogTick(now_ms);
     }
@@ -77,6 +84,21 @@ public:
     // The last table read; nothing until the link has published one.
     [[nodiscard]] const std::optional<peer::Table>& Table() const noexcept { return table_; }
 
+    // When that was; nothing without a table.
+    [[nodiscard]] std::optional<std::chrono::sys_time<std::chrono::milliseconds>> TableReadAt()
+        const noexcept {
+        return table_ ? table_read_at_ : std::nullopt;
+    }
+
+    // Hosts as it stands now, as the Hosts log writes it: whether it is on, how
+    // far the link is, and the table when that is the whole pair list. For
+    // whoever is answered from it, with the log on or off.
+    [[nodiscard]] hostlog::Frame MakeFrame(std::uint64_t now_ms) const;
+
+    // Since when each host has been heard without a break, and when it was
+    // last heard, for the Host View.
+    [[nodiscard]] const host_view::Sessions& Sessions() const noexcept { return sessions_; }
+
     // The running link, for the dialog's requests; null while Hosts is off.
     [[nodiscard]] peer::Link* Link() noexcept { return link_.Running() ? &link_ : nullptr; }
 
@@ -102,7 +124,8 @@ private:
     bool Start();
     bool StartLog();
     void LogTick(std::uint64_t now_ms);
-    [[nodiscard]] hostlog::Frame MakeFrame(std::uint64_t now_ms) const;
+    // The local time of day, in ms since midnight.
+    [[nodiscard]] static std::uint32_t LocalClockMs() noexcept;
 
     settings::HostsPreference preference_;
     peer::PairStore store_;
@@ -111,6 +134,8 @@ private:
     // store its callbacks use goes away.
     peer::Link link_;
     std::optional<peer::Table> table_;
+    std::optional<std::chrono::sys_time<std::chrono::milliseconds>> table_read_at_;
+    host_view::Sessions sessions_;
     std::optional<std::uint64_t> last_publish_ms_;
     std::vector<std::wstring> dropped_;
     std::wstring problem_;

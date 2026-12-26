@@ -35,6 +35,10 @@ struct FetchPolicy {
     std::vector<std::wstring> hosts;
     // Plain http to 127.0.0.1, for tests; https is required otherwise.
     bool loopback_http{};
+    // A GTG at an address: plain http to this one host and port only, straight
+    // to it (no proxy), and no redirect followed. Empty for any other source.
+    std::wstring http_host;
+    std::uint16_t http_port{};
     // The whole read, redirects included. Each step also has a limit of its
     // own, so the read ends at most one step past this.
     std::uint64_t deadline_ms{10 * 60'000};

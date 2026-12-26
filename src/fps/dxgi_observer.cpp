@@ -17,6 +17,7 @@
 #include <cwchar>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef GTG_FPS_ISOLATED_SMOKE
 #include <unordered_set>
@@ -26,6 +27,7 @@
 #include "fps/backend_resolution.hpp"
 #include "fps/present_path.hpp"
 #include "fps/dxgi_event.hpp"
+#include "fps/present_start.hpp"
 #include "fps/display_correlator.hpp"
 #include "fps/observer_admission.hpp"
 
@@ -182,10 +184,13 @@ std::uint64_t NowMicroseconds(const std::uint64_t frequency) noexcept {
 //
 // The events decide the family; this only names it inside the family the
 // events already established.
+//
+// TH32CS_SNAPMODULE32 adds a 32-bit program's own modules: without it a 32-bit
+// program's list holds only the 64-bit WOW64 layer, and no runtime is named.
 LoadedRuntimes BackendFromModules(const std::uint32_t pid) noexcept {
     HANDLE snapshot = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 3; ++attempt) {
-        snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+        snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (snapshot != INVALID_HANDLE_VALUE) break;
         // Microsoft documents ERROR_BAD_LENGTH as a transient module-list race.
         if (GetLastError() != ERROR_BAD_LENGTH) return {};
@@ -292,6 +297,9 @@ private:
         std::uint64_t research_inframe_unread{};
         std::uint64_t research_215{};
         std::uint64_t research_184_windowless{};
+        // Each presenting window and its kernel presents, so two windows
+        // competing for the reading can be seen as two.
+        std::array<std::pair<std::uint64_t, std::uint64_t>, 8> research_windows{};
         bool research_failed{};
         USHORT research_fail_id{};
         UCHAR research_fail_version{};
@@ -316,6 +324,9 @@ private:
         std::atomic<bool> runtime_devices_observed{false};
         LoadedRuntimes loaded_runtimes{};
         HWND window{nullptr};
+        // The foreground window when it is the target's own, else 0: what
+        // settles two of its windows presenting at comparable rates.
+        std::uint64_t preferred_window{};
         std::uint64_t qpc_frequency{};
         ULONG last_events_lost{};
         bool running{};
@@ -369,18 +380,16 @@ private:
         if (IsEqualGUID(header.ProviderId, kDxgiProvider) &&
             header.ProcessId == session->identity.pid) {
             if (id == 42) {
-                if (header.EventDescriptor.Version != 0 ||
-                    record->UserDataLength < 12) valid = false;
-                else {
-                    std::uint64_t surface{};
-                    std::uint32_t flags{};
-                    std::memcpy(&surface, record->UserData, sizeof(surface));
-                    std::memcpy(&flags,
-                        static_cast<const std::uint8_t*>(record->UserData) + 8,
-                        sizeof(flags));
-                    correlation.OnPresentStart(header.ThreadId, surface,
-                                               flags, timestamp);
-                }
+                const auto start =
+                    header.EventDescriptor.Version == 0
+                        ? ReadPresentStart(record->UserData, record->UserDataLength,
+                                           (header.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0)
+                        : std::nullopt;
+                if (!start)
+                    valid = false;
+                else
+                    correlation.OnPresentStart(header.ThreadId, start->surface, start->flags,
+                                               timestamp);
             } else if (id == 43) {
                 if (header.EventDescriptor.Version != 0 ||
                     record->UserDataLength < 4) valid = false;
@@ -486,6 +495,14 @@ private:
                     ReadEtwProperty(record, L"hWindow", window);
 #ifdef GTG_FPS_ISOLATED_SMOKE
                 if (valid && window == 0) ++session->research_184_windowless;
+                if (valid && window != 0) {
+                    for (auto& slot : session->research_windows) {
+                        if (slot.first != window && slot.first != 0) continue;
+                        slot.first = window;
+                        ++slot.second;
+                        break;
+                    }
+                }
 #endif
                 if (valid && window != 0) {
                     session->kernel_presents.fetch_add(1, std::memory_order_relaxed);
@@ -586,6 +603,13 @@ private:
         // we cannot resolve leaves the fallback size unavailable.
         session_.loaded_runtimes = BackendFromModules(identity.pid);
         session_.window = GetForegroundWindow();
+        session_.preferred_window = 0;
+        DWORD window_pid{};
+        if (session_.window != nullptr &&
+            GetWindowThreadProcessId(session_.window, &window_pid) != 0 &&
+            window_pid == identity.pid) {
+            session_.preferred_window = reinterpret_cast<std::uintptr_t>(session_.window);
+        }
         session_.presented_width.store(0, std::memory_order_relaxed);
         session_.presented_height.store(0, std::memory_order_relaxed);
         session_.saw_composition_token.store(false, std::memory_order_relaxed);
@@ -608,6 +632,7 @@ private:
             std::lock_guard lock(tracker_mutex_);
             const auto now = NowMicroseconds(session_.qpc_frequency);
             tracker_.SetTarget(identity, now);
+            tracker_.PreferWindow(session_.preferred_window);
             tracker_.MarkLost(now);  // A restarted trace never reuses old frames.
         }
 
@@ -754,6 +779,21 @@ private:
                 static_cast<unsigned long long>(session_.research_inframe_composed),
                 static_cast<unsigned long long>(session_.research_inframe_unread),
                 session_.research_luids.size());
+            for (const auto& [window, presents] : session_.research_windows) {
+                if (window == 0) break;
+                const bool foreground = session_.preferred_window != 0 &&
+                                        static_cast<std::uint32_t>(window) ==
+                                            static_cast<std::uint32_t>(session_.preferred_window);
+                std::fprintf(stderr, "[research] pid %lu: window 0x%llx presents=%llu%s\n",
+                             static_cast<unsigned long>(session_.identity.pid),
+                             static_cast<unsigned long long>(window),
+                             static_cast<unsigned long long>(presents),
+                             foreground ? " (foreground)" : "");
+            }
+            if (session_.preferred_window == 0)
+                std::fprintf(stderr,
+                             "[research] pid %lu: the foreground window is not the target's\n",
+                             static_cast<unsigned long>(session_.identity.pid));
             if (session_.research_failed)
                 std::fprintf(stderr, "[research] pid %lu: correlation FAILED first at %ls id=%u v%u (%s)\n",
                     static_cast<unsigned long>(session_.identity.pid),
@@ -769,6 +809,7 @@ private:
         session_.research_inframe_iflip = session_.research_inframe_composed = 0;
         session_.research_inframe_unread = session_.research_215 = 0;
         session_.research_184_windowless = 0;
+        session_.research_windows = {};
         session_.research_withheld = 0;
         session_.research_failed = false;
 #endif
@@ -1010,16 +1051,15 @@ std::optional<Identity> ForegroundCandidate() noexcept {
     return ProcessIdentity(pid);
 }
 
+// A 32-bit program is a candidate like any other: the kernel's present events
+// do not depend on its width, and the one DXGI payload that does is read at
+// the width its header states (present_start.hpp). Refusing it left 32-bit
+// OpenGL programs with no FPS at all.
 std::optional<Identity> ProcessIdentity(const std::uint32_t pid) noexcept {
     if (pid == 0) return std::nullopt;
     const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
                                        FALSE, pid);
     if (process == nullptr) return std::nullopt;
-    BOOL is_wow64 = FALSE;
-    if (!IsWow64Process(process, &is_wow64) || is_wow64) {
-        CloseHandle(process);
-        return std::nullopt;
-    }
     FILETIME created{}, exited{}, kernel{}, user{};
     const bool valid = GetProcessTimes(process, &created, &exited,
                                        &kernel, &user) != FALSE;

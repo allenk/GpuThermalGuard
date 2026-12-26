@@ -1,5 +1,6 @@
 #include "core/power_envelope.hpp"
 #include "net/throughput.hpp"
+#include "net/history.hpp"
 #include "net/action.hpp"
 #include "net/verdict.hpp"
 #include "core/protection.hpp"
@@ -23,6 +24,7 @@
 #include "nvml/power_operation.hpp"
 #include "telemetry/telemetry_history.hpp"
 #include "telemetry/telemetry_freshness.hpp"
+#include "telemetry/presentation_reading.hpp"
 #include "snapshot/ui_snapshot.hpp"
 #include "localization/localization.hpp"
 #include "logging/deferred_queue.hpp"
@@ -36,6 +38,7 @@
 #include "fps/observer_admission.hpp"
 #include "fps/fps_history.hpp"
 #include "fps/dxgi_event.hpp"
+#include "fps/present_start.hpp"
 #include "fps/display_correlator.hpp"
 #include "settings/settings.hpp"
 #include "sysmem/host_memory.hpp"
@@ -46,6 +49,7 @@
 #include "topapp/board.hpp"
 #include "topapp/cpu_ledger.hpp"
 #include "topapp/details.hpp"
+#include "topapp/gpu_adapter.hpp"
 #include "topapp/leader.hpp"
 #include "topapp/marquee.hpp"
 #include "topapp/memory_counters.hpp"
@@ -68,6 +72,10 @@
 #include "hostlog/writer.hpp"
 #include "tray/hosts_bridge.hpp"
 #include "tray/osd_hosts.hpp"
+#include "wingpu/d3dkmt.hpp"
+#include "wingpu/sampler.hpp"
+#include "endtask/job.hpp"
+#include "endtask/rules.hpp"
 
 #include <winsock2.h>
 #include <windows.h>
@@ -102,6 +110,12 @@
 #include <iterator>
 
 bool WtlHeadersAvailable();
+// The driver-event listener's tests, in drvevent_tests.cpp.
+std::vector<std::pair<std::string, std::function<void()>>> DrveventTests();
+#ifdef GTG_FEATURE_CKP
+// The cmdkeeper feature's tests, in ckp_tests.cpp.
+std::vector<std::pair<std::string, std::function<void()>>> CkpTests();
+#endif
 
 namespace {
 
@@ -352,8 +366,7 @@ void TestTinyFpsStability() {
     for (const double fps : {30.0, 60.0, 120.0}) {
         const auto result = tiny::MeasureFpsStability(steady(fps), newest);
         Require(result && equal(result->reference, fps) && equal(result->deviation, 0.0) &&
-                    equal(result->level, tiny::kFpsReferenceLevel) &&
-                    result->severity == tiny::Severity::Steady,
+                    equal(result->level, tiny::kFpsReferenceLevel),
                 "a steady game rests on its reference whatever its rate");
     }
 
@@ -363,23 +376,16 @@ void TestTinyFpsStability() {
         return tiny::MeasureFpsStability(samples, newest);
     };
     const auto dip = with_newest(55.0);
-    Require(dip && equal(dip->reference, 60.0) && equal(dip->level, 0.5) &&
-                dip->severity == tiny::Severity::Steady,
+    Require(dip && equal(dip->reference, 60.0) && equal(dip->level, 0.5),
             "55 against 60 drops the bar from two thirds to a half");
     const auto drop = with_newest(48.0);
-    Require(drop && equal(drop->level, 2.0 / 3.0 * 0.4) && drop->severity == tiny::Severity::Warn,
-            "48 against 60 is a warning");
+    Require(drop && equal(drop->level, 2.0 / 3.0 * 0.4) && equal(drop->deviation, -0.2),
+            "48 against 60 moves the bar three times the 20 % drop");
     const auto crash = with_newest(42.0);
-    Require(crash && crash->severity == tiny::Severity::Alarm && crash->level < 0.1,
-            "a 30 % drop is an alarm");
+    Require(crash && crash->level < 0.1, "a 30 % drop nearly empties the bar");
     const auto leap = with_newest(78.0);
-    Require(leap && leap->severity == tiny::Severity::Alarm && equal(leap->level, 1.0),
-            "a leap is as unsteady as a fall, and the bar stays in its track");
-    Require(tiny::FpsSeverity(0.10) == tiny::Severity::Warn &&
-                tiny::FpsSeverity(-0.10) == tiny::Severity::Warn &&
-                tiny::FpsSeverity(0.0999) == tiny::Severity::Steady &&
-                tiny::FpsSeverity(-0.25) == tiny::Severity::Alarm,
-            "severity bounds hold in both directions");
+    Require(leap && equal(leap->level, 1.0),
+            "a leap moves the bar as a fall does, and the bar stays in its track");
 
     Require(!tiny::MeasureFpsStability(steady(60.0), newest + 2'000),
             "an old newest reading is not now");
@@ -398,7 +404,7 @@ void TestTinyFpsStability() {
             "too few samples of the new program: the bar rests on its reference");
     push(switched, newest + 2'000, 45.0, other, 7);
     const auto later = tiny::MeasureFpsStability(switched, newest + 2'000);
-    Require(later && equal(later->reference, 60.0) && later->severity == tiny::Severity::Alarm,
+    Require(later && equal(later->reference, 60.0) && equal(later->deviation, -0.25),
             "the new program is judged against its own median, not the last one's");
     auto moved = steady(120.0);
     push(moved, newest + 500, 60.0, game, 8);
@@ -644,6 +650,111 @@ void TestFpsRateReclaimsOldSwapchains() {
     Require(recovered.status == Status::Ready && recovered.surface == 1 &&
             recovered.displayed_fps >= 49.0 && recovered.displayed_fps <= 51.0,
         "transient capacity ambiguity must recover after one surface stabilizes");
+}
+
+// Measured 2026-12-09 on the owner's Latitude: a 32-bit freeglut program with a
+// GLUI control panel, 720 kernel presents in 15 s and the record never ready.
+// The panel is a child OpenGL window redrawn as often as the 3D view, so the
+// two windows present about 24 times a second each.
+void TestFpsRatePrefersTheForegroundWindowOnlyWhenWindowsCompete() {
+    using gtg::fps::Identity;
+    using gtg::fps::RateTracker;
+    using gtg::fps::Status;
+    const Identity program{2256, 77};
+    const Identity next_program{2300, 78};
+    constexpr std::uint64_t kView = 0x000A0B2C;
+    constexpr std::uint64_t kPanel = 0x000C0D3E;
+    constexpr std::uint64_t kFrame24 = 41'666;
+    const auto both = [&](RateTracker& tracker, const Identity& who, const std::uint64_t view,
+                          const std::uint64_t panel, const std::uint64_t step,
+                          const std::uint64_t until) {
+        for (std::uint64_t t = 0; t <= until; t += step) {
+            tracker.RecordPresented(who, view, t);
+            tracker.RecordPresented(who, panel, t + 500);
+        }
+    };
+
+    RateTracker unpreferred;
+    unpreferred.SetTarget(program, 0);
+    both(unpreferred, program, kView, kPanel, kFrame24, 2'000'000);
+    Require(unpreferred.Read(2'100'000, true).status == Status::Unavailable,
+            "two windows at the same rate and no preference: no number, as before");
+
+    RateTracker preferred;
+    preferred.SetTarget(program, 0);
+    preferred.PreferWindow(kView);
+    both(preferred, program, kView, kPanel, kFrame24, 2'000'000);
+    const auto view = preferred.Read(2'100'000, true);
+    Require(view.status == Status::Ready && view.surface == kView && view.displayed_fps > 23.5 &&
+                view.displayed_fps < 24.5,
+            "two windows competing: the foreground one is read, at its own 24 fps");
+
+    RateTracker absent;
+    absent.SetTarget(program, 0);
+    absent.PreferWindow(0x000E0F40);
+    both(absent, program, kView, kPanel, kFrame24, 2'000'000);
+    Require(absent.Read(2'100'000, true).status == Status::Unavailable,
+            "a foreground window that presents nothing settles nothing");
+
+    RateTracker behind;
+    behind.SetTarget(program, 0);
+    behind.PreferWindow(kPanel);
+    for (std::uint64_t t = 0; t <= 2'000'000; t += 33'333) {
+        behind.RecordPresented(program, kView, t);
+        behind.RecordPresented(program, 0x000E0F40, t + 300);
+    }
+    for (std::uint64_t t = 0; t <= 2'000'000; t += 200'000)
+        behind.RecordPresented(program, kPanel, t + 600);
+    Require(behind.Read(2'100'000, true).status == Status::Unavailable,
+            "a foreground window far behind two competing windows is not a contender");
+
+    RateTracker dominant;
+    dominant.SetTarget(program, 0);
+    dominant.PreferWindow(kPanel);
+    for (std::uint64_t t = 0; t <= 2'000'000; t += 20'000)
+        dominant.RecordPresented(program, kView, t);
+    for (std::uint64_t t = 0; t <= 2'000'000; t += 200'000)
+        dominant.RecordPresented(program, kPanel, t + 500);
+    const auto busiest = dominant.Read(2'100'000, true);
+    Require(busiest.status == Status::Ready && busiest.surface == kView &&
+                busiest.displayed_fps > 49.0 && busiest.displayed_fps < 51.0,
+            "a window presenting ten times as often still wins, whatever is in front");
+
+    RateTracker displayed;
+    displayed.SetTarget(program, 0);
+    displayed.PreferWindow(kView);
+    for (std::uint64_t t = 0; t <= 2'000'000; t += kFrame24) {
+        displayed.RecordDisplayed(program, kView, t);
+        displayed.RecordDisplayed(program, kPanel, t + 500);
+    }
+    Require(displayed.Read(2'100'000, true).status == Status::Unavailable,
+            "displayed frames are keyed by composition surface; no window settles them");
+
+    // A 32-bit program's handle as the kernel's event can carry it, against the
+    // same handle as the foreground window returns it.
+    constexpr std::uint64_t kExtended = 0xFFFFFFFF80001234ULL;
+    RateTracker extended;
+    extended.SetTarget(program, 0);
+    extended.PreferWindow(0x80001234ULL);
+    both(extended, program, kExtended, kPanel, kFrame24, 2'000'000);
+    const auto matched = extended.Read(2'100'000, true);
+    Require(matched.status == Status::Ready && matched.surface == kExtended,
+            "a sign-extended handle is the same window");
+
+    RateTracker truncated;
+    truncated.SetTarget(program, 0);
+    truncated.PreferWindow(kView);
+    both(truncated, program, kView, kPanel, 500, 1'500'000);
+    Require(truncated.Read(1'600'000, true).status == Status::Unavailable,
+            "a foreground window whose ring wrapped inside the second gives no number");
+
+    preferred.SetTarget(next_program, 2'100'000);
+    for (std::uint64_t t = 2'200'000; t <= 4'200'000; t += kFrame24) {
+        preferred.RecordPresented(next_program, kView, t);
+        preferred.RecordPresented(next_program, kPanel, t + 500);
+    }
+    Require(preferred.Read(4'300'000, true).status == Status::Unavailable,
+            "another program does not inherit the last one's foreground window");
 }
 
 // Measured 2026-10-01 on a commercial game's login screen: PresentMon saw
@@ -993,6 +1104,43 @@ void TestFpsHistoryFollowsSampledForeground() {
     Require(history.Samples().empty(), "disabling FPS clears its volatile history");
 }
 
+// The reading a reader outside is given: the one the newest point was made of,
+// with its own time, and none as soon as that point has none.
+void TestFpsHistoryCurrentReading() {
+    using gtg::fps::History;
+    using gtg::fps::Identity;
+    using gtg::fps::Measure;
+    using gtg::fps::Snapshot;
+    using gtg::fps::Status;
+    History history;
+    const Identity a{42, 1234};
+    const Identity b{43, 5678};
+    Snapshot reading{Status::Ready, 60.0, a, 9, 77'000};
+    reading.measure = Measure::Presented;
+    const auto none = [&] {
+        return history.Current().status != Status::Ready && history.Current().sampled_at_us == 0;
+    };
+    Require(none(), "nothing before the first");
+
+    history.Record(1'000, a, reading);
+    history.Record(1'500, a, reading);
+    Require(history.Current().displayed_fps == 60.0 && history.Current().sampled_at_us == 77'000 &&
+                history.Current().measure == Measure::Presented,
+            "the same reading keeps the time it was taken");
+    history.Record(2'000, b, reading);
+    Require(none(), "another program in front does not inherit it");
+    history.Record(2'500, a, reading);
+    history.Record(3'000, std::nullopt, reading);
+    Require(none(), "nor does no program");
+    history.Record(3'500, a, reading);
+    history.Record(4'000, a, Snapshot{Status::Warmup, 0.0, a});
+    Require(none(), "nor one that is not measured yet");
+    history.Record(4'500, a, reading);
+    Require(!none(), "back again");
+    history.Clear();
+    Require(none(), "switched off, it is gone");
+}
+
 void TestFpsHistoryBoundsAndZeroSemantics() {
     using gtg::fps::History;
     using gtg::fps::Identity;
@@ -1118,6 +1266,44 @@ void TestDxgiPresentMatchingRejectsFailedAndTestCalls() {
         "unknown event schema version must be rejected");
     Require(!matcher.OnEvent(RawDxgiEvent{42, 0, 8, start.data(), 4, 500}),
         "truncated payload must be rejected");
+}
+
+// A 32-bit program's Present Start carries a 4-byte swap chain address. Read
+// as 8 bytes, its sync interval of 1 becomes the flags and every vsynced
+// present looks like DXGI_PRESENT_TEST.
+void TestPresentStartReadsThePointerWidthItsHeaderStates() {
+    using gtg::fps::ReadPresentStart;
+    const std::uint32_t narrow_surface = 0x00C0FFEEU;
+    const std::uint32_t flags = 0;
+    const std::int32_t sync_interval = 1;
+    std::array<std::uint8_t, 12> narrow{};
+    std::memcpy(narrow.data(), &narrow_surface, 4);
+    std::memcpy(narrow.data() + 4, &flags, 4);
+    std::memcpy(narrow.data() + 8, &sync_interval, 4);
+    const auto read32 = ReadPresentStart(narrow.data(), narrow.size(), true);
+    Require(read32 && read32->surface == narrow_surface && read32->flags == 0,
+            "a 32-bit Present Start reads a 4-byte address and the flags after it");
+    const auto misread = ReadPresentStart(narrow.data(), narrow.size(), false);
+    Require(misread && misread->flags == 1,
+            "read as 64-bit the same bytes put the sync interval in the flags");
+
+    const std::uint64_t wide_surface = 0x00007FF612345678ULL;
+    const std::uint32_t test_flag = 1;
+    std::array<std::uint8_t, 16> wide{};
+    std::memcpy(wide.data(), &wide_surface, 8);
+    std::memcpy(wide.data() + 8, &test_flag, 4);
+    const auto read64 = ReadPresentStart(wide.data(), wide.size(), false);
+    Require(read64 && read64->surface == wide_surface && read64->flags == test_flag,
+            "a 64-bit Present Start reads an 8-byte address and the flags after it");
+
+    Require(!ReadPresentStart(narrow.data(), 7, true),
+            "a 32-bit payload too short for the address and the flags is rejected");
+    Require(!ReadPresentStart(wide.data(), 11, false),
+            "a 64-bit payload too short for the address and the flags is rejected");
+    Require(ReadPresentStart(wide.data(), 12, false).has_value() &&
+                ReadPresentStart(narrow.data(), 8, true).has_value(),
+            "exactly the address and the flags is enough");
+    Require(!ReadPresentStart(nullptr, 16, false), "no payload is rejected");
 }
 
 void TestComposedFlipRequiresVerifiedScanout() {
@@ -2331,6 +2517,146 @@ void TestOsdCards() {
             "the cards' window is the lanes' window");
 }
 
+// The OSD background opacity: how opaque the panel is. 100 is solid, 85 is the
+// look from before the choice existed, and below that the panel and the plates
+// scale down; the panel never reaches alpha 0, which would let the pointer
+// through the window.
+void TestOsdBackgroundOpacityRule() {
+    using gtg::settings::kOsdBackgroundOpacityDefault;
+    using gtg::settings::SanitizeOsdBackgroundOpacity;
+    using gtg::tray::compact::BackgroundAlpha;
+    using gtg::tray::compact::PanelAlpha;
+    for (const int step : gtg::settings::kOsdBackgroundOpacitySteps) {
+        Require(SanitizeOsdBackgroundOpacity(step) == step, "every step reads back as itself");
+    }
+    Require(kOsdBackgroundOpacityDefault == 85, "the default is the look from before");
+    Require(SanitizeOsdBackgroundOpacity(50) == 85 && SanitizeOsdBackgroundOpacity(-1) == 85 &&
+                SanitizeOsdBackgroundOpacity(101) == 85 && SanitizeOsdBackgroundOpacity(80) == 85,
+            "a value that is not a step reads as the default, never the nearest step");
+    Require(gtg::settings::kOsdBackgroundOpacitySteps[0] == 100,
+            "solid is the first choice");
+    Require(SanitizeOsdBackgroundOpacity(95) == 95 && SanitizeOsdBackgroundOpacity(90) == 90,
+            "95 and 90 are steps, for a white page or scene behind the OSD");
+    for (std::size_t i = 1; i < std::size(gtg::settings::kOsdBackgroundOpacitySteps); ++i) {
+        Require(gtg::settings::kOsdBackgroundOpacitySteps[i] <
+                    gtg::settings::kOsdBackgroundOpacitySteps[i - 1],
+                "the steps run from most opaque to least, as the dropdown lists them");
+    }
+
+    Require(PanelAlpha(220, 100) == 255 && PanelAlpha(200, 100) == 255,
+            "at 100 % the panel is solid, top to bottom");
+    Require(PanelAlpha(220, 85) == 220 && PanelAlpha(200, 85) == 200 &&
+                BackgroundAlpha(12, 85) == 12 && BackgroundAlpha(15, 85) == 15,
+            "at 85 % every alpha is as before");
+    Require(BackgroundAlpha(12, 100) == 12 && BackgroundAlpha(15, 100) == 15,
+            "a plate over the solid panel keeps its tint");
+    Require(PanelAlpha(220, 40) == 104 && PanelAlpha(200, 40) == 94 &&
+                BackgroundAlpha(15, 40) == 7,
+            "below 85 % each alpha scales from the original, rounded");
+    Require(PanelAlpha(220, 95) == 243 && PanelAlpha(200, 95) == 237 &&
+                PanelAlpha(220, 90) == 232 && PanelAlpha(200, 90) == 218,
+            "above 85 % each panel alpha rises from the original towards solid, rounded");
+    Require(BackgroundAlpha(12, 95) == 12 && BackgroundAlpha(15, 90) == 15,
+            "above 85 % a plate keeps its tint, as over the solid panel");
+    for (const int step : {95, 90, 70, 55, 40, 20}) {
+        const double top = 100.0 * PanelAlpha(220, step) / 255.0;
+        Require(std::abs(top - step) < 1.5, "the panel's top is as opaque as the step says");
+    }
+    for (std::size_t i = 1; i < std::size(gtg::settings::kOsdBackgroundOpacitySteps); ++i) {
+        const int more = gtg::settings::kOsdBackgroundOpacitySteps[i - 1];
+        const int less = gtg::settings::kOsdBackgroundOpacitySteps[i];
+        Require(PanelAlpha(220, less) < PanelAlpha(220, more) &&
+                    PanelAlpha(200, less) < PanelAlpha(200, more),
+                "every step down makes the panel's top and bottom more transparent");
+    }
+    Require(BackgroundAlpha(15, 0) == 0, "a plate at 0 % is gone");
+    Require(PanelAlpha(220, 0) == 1 && PanelAlpha(200, 0) == 1,
+            "the panel at 0 % is alpha 1, never 0");
+    using gtg::tray::compact::PlateAlpha;
+    Require(PlateAlpha(15, 46, true, 0) == 46 && PlateAlpha(15, 46, true, 40) == 46,
+            "a raised plate is a signal and keeps its alpha at any opacity");
+    Require(PlateAlpha(15, 46, false, 40) == 7 && PlateAlpha(15, 46, false, 85) == 15,
+            "a plain plate fades with the background");
+}
+
+// Without an NVIDIA GPU the GPU's records have no source and are not placed.
+// It is a fact of the machine, not a setting: the stored layout is never
+// rewritten for it, and every record comes back to its place with a GPU.
+void TestUnsourcedRecordsAreNotPlaced() {
+    using namespace gtg::tray::compact;
+    const Layout standard{};
+    const Placement cpu_only = Resolve(standard, false, false, false, false, kNvidiaRecords);
+    Require(cpu_only.count == 1 && cpu_only.cells[0] == Metric::Cpu && cpu_only.rows == 1,
+            "with no GPU and no optional record, CPU alone is placed");
+    const Placement full = Resolve(standard, true, true, true, false, kNvidiaRecords);
+    Require(full.count == 4 && full.cells[0] == Metric::Cpu && full.cells[1] == Metric::Ram &&
+                full.cells[2] == Metric::Fps && full.cells[3] == Metric::Network,
+            "the rest keep the reader's order");
+    for (int i = 0; i < full.count; ++i) {
+        Require((kNvidiaRecords & RecordBit(full.cells[static_cast<std::size_t>(i)])) == 0,
+                "no unsourced record is placed");
+    }
+    const Placement sourced = Resolve(standard, true, true, true, false, 0);
+    Require(sourced.count == 8 && sourced.cells[0] == Metric::Temperature,
+            "an empty mask places what it placed before");
+
+    // The rows reflow as they do when an optional record is switched off.
+    Layout split = standard;
+    split.breaks = 1u << 1;   // end the first row after placed slot 1
+    const Placement split_hidden = Resolve(split, true, true, true, false, kNvidiaRecords);
+    Require(split_hidden.rows == 2 && split_hidden.row_length[0] == 2 &&
+                split_hidden.row_length[1] == 2,
+            "breaks are per placed slot, so the hidden records' slots are not kept");
+
+    // Rearranging while the GPU's records are hidden moves only what is shown;
+    // the hidden records keep their places in the order.
+    const Placement two = Resolve(standard, true, false, false, false, kNvidiaRecords);
+    Require(two.count == 2 && two.cells[0] == Metric::Cpu && two.cells[1] == Metric::Ram,
+            "CPU and RAM are placed");
+    const Layout moved = ApplyDrop(standard, two, 1, 0, 0);
+    Require(IsValidLayout(moved), "the dropped arrangement is a valid one");
+    for (int i = 0; i < 4; ++i) {
+        Require(moved.order[static_cast<std::size_t>(i)] ==
+                    standard.order[static_cast<std::size_t>(i)],
+                "a hidden record keeps its position in the order");
+    }
+    const Placement back = Resolve(moved, true, false, false, false, 0);
+    Require(back.cells[0] == Metric::Temperature && back.cells[3] == Metric::Gpu &&
+                back.cells[4] == Metric::Ram && back.cells[5] == Metric::Cpu,
+            "with a GPU, every record is back where it was, and the move is kept");
+
+    // Fewer than five lanes keep the five-record lane height.
+    const double five_lane = (ExpandedHeight(5) - 31.0) / 5.0;
+    for (int count = 1; count < kCellsPerRow; ++count) {
+        const double lane = (ExpandedHeight(count) - 31.0) / count;
+        Require(lane >= five_lane && lane < five_lane + 1.0,
+                "a lane is as tall as at five records, rounded up");
+        Require(ExpandedMinimumHeight(count) < ExpandedHeight(count),
+                "the floor stays below the natural height");
+    }
+    Require(ExpandedHeight(1) == 91, "one lane: 31 dip of header and 60 of lane");
+    Require(ExpandedHeight(5) == 330, "five lanes are as they were");
+    Require(ChooseFootprint(true, cpu_only, 1920, 1080).width == CollapsedWidth(1),
+            "a single compact cell is one column wide");
+    Require(ChooseFootprint(false, cpu_only, 1920, 1080).height == ExpandedHeight(1),
+            "and the expanded window is one lane tall");
+
+    // What Windows can read brings its records back; Power never comes back.
+    Require(UnsourcedWithout(false, false, false) == kNvidiaRecords,
+            "nothing from Windows: all four stay out");
+    Require(UnsourcedWithout(true, true, true) == RecordBit(Metric::Power),
+            "everything Windows reads: only Power stays out");
+    Require(UnsourcedWithout(true, true, false) ==
+                (RecordBit(Metric::Power) | RecordBit(Metric::Temperature)),
+            "a driver without the sensor keeps Temperature out");
+    const Placement windows = Resolve(standard, false, false, false, false,
+                                      UnsourcedWithout(true, true, true));
+    Require(windows.count == 4 && windows.cells[0] == Metric::Temperature &&
+                windows.cells[1] == Metric::Vram && windows.cells[2] == Metric::Gpu &&
+                windows.cells[3] == Metric::Cpu,
+            "with Windows' readings the GPU's records return in the reader's order, Power absent");
+}
+
 void TestExpandedHeightRule() {
     using namespace gtg::tray::compact;
     Require(ExpandedHeight(5) == 330 && ExpandedHeight(6) == 355 && ExpandedHeight(7) == 380 &&
@@ -2382,6 +2708,296 @@ void TestExpandedHeightRule() {
     for (int i = 0; i < kRecordCount; ++i)
         letters |= 1u << (Letter(static_cast<Metric>(i)) - L'A');
     Require(std::popcount(letters) == kRecordCount, "and no two records share a letter");
+}
+
+// A paired host as the Host View tests need one: heard `state_ms`, with a
+// state whose protection is given.
+gtg::peer::HostRow HostViewRow(const std::uint64_t id, const wchar_t* name,
+                               const std::optional<std::uint64_t> state_ms,
+                               const std::optional<std::uint64_t> goodbye_ms,
+                               const gtg::peer::Protection protection) {
+    using namespace gtg;
+    peer::HostRow row;
+    row.peer = id;
+    row.name = name;
+    row.heard = {state_ms, goodbye_ms};
+    row.endpoint = peer::Endpoint{{192, 168, 0, static_cast<std::uint8_t>(id)}, 29'480};
+    if (state_ms) {
+        peer::HostState state;
+        state.name = name;
+        state.protection = protection;
+        state.version = {1, 3, 6};
+        state.records[static_cast<std::size_t>(peer::Record::Gpu)] = {0.5F,  0.7F,  false,
+                                                                      false, 50.0F, {}};
+        row.state = state;
+    }
+    return row;
+}
+
+void TestHostViewAssess() {
+    using namespace gtg;
+    using gtg::localization::UiLanguage;
+    using tray::host_view::Assess;
+    using tray::host_view::Verdict;
+    const UiLanguage language = gtg::localization::Current();
+    gtg::localization::SetCurrent(UiLanguage::English);
+    tray::host_view::Host host;
+    host.peer = 7;
+    host.presence = peer::Presence::Online;
+    host.state = peer::HostState{};
+    host.state->protection = peer::Protection::Normal;
+    auto& records = host.state->records;
+    const auto record = [&](const peer::Record which) -> peer::RecordState& {
+        return records[static_cast<std::size_t>(which)];
+    };
+
+    auto a = Assess(host);
+    Require(a.verdict == Verdict::Normal && a.badge == L"Normal" && a.reasons.size() == 1,
+            "armed and quiet reads normal, with one line saying so");
+
+    record(peer::Record::Vram) = {0.92F, 0.7F, true, false, 92.0F, {}};
+    record(peer::Record::Gpu) = {0.98F, 0.7F, true, false, 98.0F, {}};
+    a = Assess(host);
+    Require(a.verdict == Verdict::Attention && a.reasons.size() == 1 &&
+                a.reasons[0] == L"VRAM 92%, GPU 98% under sustained load",
+            "raised records are listed, with their readings, as the sender raised them");
+
+    record(peer::Record::Temperature) = {0.75F, 0.73F, true, false, 86.0F, {}};
+    host.state->protection = peer::Protection::SafePower;
+    a = Assess(host);
+    Require(a.verdict == Verdict::Attention && a.reasons.size() == 2 &&
+                a.reasons[1].find(L"Temp") == std::wstring::npos,
+            "under safe power the temperature is the protection line's, not repeated");
+    host.state->protection = peer::Protection::Normal;
+    a = Assess(host);
+    Require(a.reasons.size() == 1 && a.reasons[0].find(L"Temp") == 0,
+            "with protection normal a raised temperature is listed");
+
+    host.state->protection = peer::Protection::Fault;
+    Require(Assess(host).verdict == Verdict::Alert, "a fault is an alert");
+
+    tray::host_view::Host quiet;
+    quiet.presence = peer::Presence::Online;
+    quiet.state = peer::HostState{};
+    quiet.state->protection = peer::Protection::Unknown;
+    a = Assess(quiet);
+    Require(a.verdict == Verdict::Unknown && a.badge == L"Monitoring only",
+            "no protection running and nothing raised: monitoring only");
+    quiet.state->records[static_cast<std::size_t>(peer::Record::Cpu)] = {0.95F, 0.8F,  true,
+                                                                         false, 95.0F, {}};
+    Require(Assess(quiet).verdict == Verdict::Attention,
+            "monitoring only, but a record raised: attention");
+
+    // A GTG from before FPS stopped warning still sends an unsteady game's FPS
+    // raised, with its alarm flag.
+    tray::host_view::Host fps = quiet;
+    fps.state->records = {};
+    fps.state->records[static_cast<std::size_t>(peer::Record::Fps)] = {0.1F, 0.67F, true,
+                                                                       true, 42.0F, {}};
+    fps.state->protection = peer::Protection::Normal;
+    a = Assess(fps);
+    Require(a.verdict == Verdict::Normal && a.reasons.size() == 1 &&
+                a.reasons[0].find(L"FPS") == std::wstring::npos,
+            "an unsteady FPS, even sent raised, needs no attention");
+    Require(
+        !tray::host_view::ShowsRaised(
+            peer::Record::Fps, fps.state->records[static_cast<std::size_t>(peer::Record::Fps)]) &&
+            tray::host_view::ShowsRaised(peer::Record::Vram, {0.9F, 0.7F, true, false, 90.0F, {}}),
+        "its bar is not drawn raised either; other records are, as sent");
+    fps.state->records[static_cast<std::size_t>(peer::Record::Cpu)] = {0.95F, 0.8F,  true,
+                                                                       false, 95.0F, {}};
+    a = Assess(fps);
+    Require(a.verdict == Verdict::Attention && a.reasons.size() == 1 &&
+                a.reasons[0] == L"CPU 95% under sustained load",
+            "beside a raised record, FPS is not listed");
+    fps.state->records = {};
+    fps.state->stale = true;
+    Require(Assess(fps).verdict == Verdict::Attention, "stale telemetry needs attention");
+    fps.state->stale = false;
+    fps.presence = peer::Presence::Dim;
+    fps.silent_s = 5;
+    a = Assess(fps);
+    Require(a.verdict == Verdict::Attention && a.reasons.back() == L"Late: nothing for 5 s",
+            "a late host needs attention, and says for how long");
+
+    tray::host_view::Host lost = host;
+    lost.presence = peer::Presence::Lost;
+    a = Assess(lost);
+    Require(a.verdict == Verdict::Alert && a.reasons.size() == 2,
+            "lost is an alert whatever it last sent");
+    lost.presence = peer::Presence::Offline;
+    Require(Assess(lost).verdict == Verdict::Unknown && Assess(lost).badge == L"Offline",
+            "a goodbye is offline, not an alert");
+    tray::host_view::Host never;
+    never.presence = peer::Presence::NotHeard;
+    never.issued = true;
+    never.clock_skew_ms = -125'400;
+    a = Assess(never);
+    Require(a.verdict == Verdict::Unknown && a.reasons.size() == 3 &&
+                a.reasons[1] == L"Refused: clocks 125 s apart",
+            "not heard: why it may be, the clock and the firewall");
+    Require(tray::host_view::Duration(42) == L"42 s" &&
+                tray::host_view::Duration(725) == L"12 min 05 s" &&
+                tray::host_view::Duration(93'840) == L"26 h 04 min",
+            "a span in words, never read as a time of day");
+    gtg::localization::SetCurrent(language);
+}
+
+void TestHostViewSessions() {
+    using namespace gtg;
+    using tray::host_view::ClockAt;
+    using tray::host_view::Sessions;
+    Require(ClockAt(10'000, 12'500, 3'600'000) == 3'597'500, "two and a half seconds ago");
+    Require(ClockAt(10'000, 12'500, 1'000) == 86'398'500, "across midnight");
+
+    std::uint64_t now = 100'000;
+    const std::uint32_t clock = 4 * 3'600'000;
+    peer::Table table;
+    table.hosts = {HostViewRow(1, L"One", now - 400, {}, peer::Protection::Normal)};
+    Sessions sessions;
+    sessions.Observe(table, now, clock);
+    const auto* entry = sessions.Find(1);
+    Require(entry != nullptr && entry->since_ms == now - 400 && entry->last_clock_ms == clock - 400,
+            "the first state seen starts the run, at the local time it arrived");
+    for (int i = 1; i <= 5; ++i) {
+        now += 1'000;
+        table.hosts[0].heard.state_ms = now - 300;
+        sessions.Observe(table, now, clock + static_cast<std::uint32_t>(i) * 1'000);
+    }
+    entry = sessions.Find(1);
+    Require(entry->since_ms == 100'000 - 400, "a state a second keeps the run");
+    const std::uint32_t last_clock = entry->last_clock_ms;
+    // Read again a moment later with no new state: the time stays.
+    sessions.Observe(table, now + 150, clock + 5'150);
+    Require(sessions.Find(1)->last_clock_ms == last_clock, "a time on the page never moves");
+
+    now += 12'000;
+    table.hosts[0].heard.state_ms = now;
+    sessions.Observe(table, now, clock + 17'000);
+    Require(sessions.Find(1)->since_ms == now, "a silence longer than lost starts a new run");
+
+    table.hosts[0].heard.goodbye_ms = now + 500;
+    sessions.Observe(table, now + 600, clock + 17'600);
+    Require(sessions.Find(1)->goodbye_ms == now + 500 &&
+                sessions.Find(1)->goodbye_clock_ms == clock + 17'500,
+            "a goodbye is kept with its local time");
+    now += 1'500;
+    table.hosts[0].heard.state_ms = now;
+    sessions.Observe(table, now, clock + 18'500);
+    Require(sessions.Find(1)->since_ms == now, "back after a goodbye starts a new run");
+
+    table.hosts.clear();
+    sessions.Observe(table, now, clock);
+    Require(sessions.Find(1) == nullptr, "a removed pair is forgotten");
+}
+
+void TestHostViewModel() {
+    using namespace gtg;
+    const std::uint64_t now = 1'000'000;
+    peer::Table table;
+    table.hosts = {
+        HostViewRow(1, L"Calm", now - 500, {}, peer::Protection::Normal),
+        HostViewRow(2, L"Gone", now - 42'500, {}, peer::Protection::Normal),
+        HostViewRow(3, L"Asleep", now - 60'000, now - 30'000, peer::Protection::Normal),
+        HostViewRow(4, L"Never", {}, {}, peer::Protection::Normal),
+        HostViewRow(5, L"Hot", now - 300, {}, peer::Protection::SafePower),
+        HostViewRow(6, L"Six", now - 300, {}, peer::Protection::Normal),
+    };
+    tray::host_view::Sessions sessions;
+    sessions.Observe(table, now, 4 * 3'600'000);
+    const auto hosts = tray::host_view::MakeHosts(table, now + 1'000, sessions);
+    Require(hosts.size() == 6 && hosts[3].name == L"Never" && hosts[5].peer == 6,
+            "every paired host, in the reader's order");
+    Require(
+        hosts[1].presence == peer::Presence::Lost && hosts[1].state &&
+            hosts[1].state->records[static_cast<std::size_t>(peer::Record::Gpu)].value == 50.0F &&
+            hosts[1].last_clock_s == (4 * 3'600'000 - 42'500) / 1'000,
+        "a lost host keeps the last state it sent, and when it sent it");
+    Require(hosts[0].heard_for_s == 1 && !hosts[1].heard_for_s,
+            "how long it has been heard, only while present");
+    Require(hosts[2].presence == peer::Presence::Offline && hosts[2].goodbye_clock_s,
+            "an offline host keeps the time of its goodbye");
+    Require(!hosts[3].state && hosts[3].presence == peer::Presence::NotHeard,
+            "never heard: nothing to show");
+    Require(hosts[0].endpoint &&
+                tray::host_view::EndpointText(*hosts[0].endpoint) == L"192.168.0.1:29480",
+            "the address it is heard from");
+    Require(tray::host_view::OpeningPeer(hosts) == 2u,
+            "off every host it opens on the first alert");
+    std::vector<tray::host_view::Host> calm(hosts.begin(), hosts.begin() + 1);
+    Require(tray::host_view::OpeningPeer(calm) == 1u, "or on the first host");
+    Require(!tray::host_view::OpeningPeer({}), "and on nothing without a pair");
+    Require(tray::host_view::IndexOf(hosts, 5) == 4 && tray::host_view::IndexOf(hosts, 99) == 0,
+            "a host no longer paired gives way to the first");
+
+    const auto view = tray::osd_hosts::MakeView(table, now);
+    Require(view.shown[0].peer == 1, "the record's hosts carry their ids, for the double-click");
+
+    Require(tray::host_view::ClockText(4 * 3'600 + 19 * 60 + 18) == L"04:19:18",
+            "a time of day as hh:mm:ss");
+}
+
+void TestHostViewGeometry() {
+    using namespace gtg;
+    using tray::host_view::Box;
+    using tray::host_view::Target;
+    const auto g = tray::host_view::MakeGeometry(388.0F, 452.0F, 6);
+    Require(g.back.x == 6.0F && g.back.y == 33.0F && g.back.width == 22.0F,
+            "back where Details has it");
+    Require(g.pager.x + g.pager.width == 382.0F, "the pager at the title's end");
+    Require(tray::host_view::HitTest(g, 10.0F, 40.0F).target == Target::Back, "back");
+    Require(tray::host_view::HitTest(g, g.pager.x + 5.0F, 40.0F).target == Target::Previous &&
+                tray::host_view::HitTest(g, g.pager.x + g.pager.width - 5.0F, 40.0F).target ==
+                    Target::Next,
+            "the pager's halves step back and forward");
+    const float strip_y = g.strip.y + g.strip.height / 2.0F;
+    for (std::size_t i = 0; i < 6; ++i) {
+        const Box chip = tray::host_view::ChipAt(g, i, false);
+        const auto hit = tray::host_view::HitTest(g, chip.x + chip.width / 2.0F, strip_y);
+        Require(hit.target == Target::Chip && hit.chip == i, "each chip answers for its host");
+    }
+    Require(tray::host_view::HitTest(g, 300.0F, strip_y).target == Target::None,
+            "the strip past the last chip is nobody's");
+    const auto sixteen = tray::host_view::MakeGeometry(388.0F, 452.0F, 16);
+    const Box last = tray::host_view::ChipAt(sixteen, 15, false);
+    Require(last.x + last.width <= sixteen.right + 0.01F &&
+                tray::host_view::HitTest(sixteen, last.x + 1.0F, strip_y).chip == 15,
+            "sixteen chips fit the strip");
+    Require(tray::host_view::HitTest(g, 200.0F, 200.0F).target == Target::None,
+            "the page's body is not a control");
+
+    Require(tray::host_view::Step(0, 6, false) == 5 && tray::host_view::Step(5, 6, true) == 0 &&
+                tray::host_view::Step(2, 6, true) == 3 && tray::host_view::Step(0, 0, true) == 0,
+            "the pager wraps at both ends");
+
+    const Box cell{10.0F, 20.0F, 60.0F, 51.0F};
+    const Box one = tray::host_view::CellPlace(cell, 1, 0, 1.0F);
+    Require(one == Box{13.0F, 35.0F, 54.0F, 33.0F}, "one host fills the cell under its label");
+    const Box right = tray::host_view::CellPlace(cell, 2, 1, 1.0F);
+    Require(right.x == 13.0F + 25.5F + 3.0F && right.width == 25.5F, "two side by side");
+    const Box fourth = tray::host_view::CellPlace(cell, 4, 3, 1.0F);
+    Require(fourth.x == right.x && fourth.y == 35.0F + 15.0F + 3.0F, "four in quarters");
+    const Box lane0 = tray::host_view::LanePlace({6.0F, 400.0F, 376.0F, 40.0F}, 0, 1.0F);
+    const Box lane3 = tray::host_view::LanePlace({6.0F, 400.0F, 376.0F, 40.0F}, 3, 1.0F);
+    Require(lane0.y == 402.0F && lane0.height == 36.0F && lane3.x > lane0.x + 3.0F * lane0.width,
+            "four places across the lane");
+    // Drawing and hit testing share this geometry, so a click test would move
+    // with a wrong place; pin it to the lane's graph instead.
+    const auto graph = tray::compact::LaneGraphSpan(6.0F, 376.0F, tray::compact::LaneScale(40.0F));
+    Require(std::abs(lane0.x - graph.x) < 0.01F &&
+                std::abs(lane3.x + lane3.width - (graph.x + graph.width)) < 0.01F,
+            "the four places fill the lane's graph, edge to edge");
+    const Box card = {6.0F, 300.0F, 376.0F, 120.0F};
+    Require(
+        tray::host_view::CardPlace(card, true, 2, 1, 1.0F).width == (376.0F - 8.0F - 12.0F) / 4.0F,
+        "a wide card keeps four places whatever the count");
+    const auto at = [&](const float x, const float y) {
+        return tray::host_view::PlaceAt(4, x, y, [&](const std::size_t i) {
+            return tray::host_view::CellPlace(cell, 4, i, 1.0F);
+        });
+    };
+    Require(at(fourth.x + 1.0F, fourth.y + 1.0F) == 3u && !at(11.0F, 22.0F),
+            "a press finds the host drawn under it, and the label is no host's");
 }
 
 void TestOsdHostsView() {
@@ -2817,6 +3433,126 @@ void TestNetworkThroughputArithmetic() {
     // One span for both curves, so their heights compare honestly.
     Require(SharedPeak({12.0, 800.0}) == 800.0, "the peak is the larger one");
     Require(SharedPeak({800.0, 12.0}) == 800.0, "whichever direction it is in");
+}
+
+void TestNetworkHistoryTrailingSecond() {
+    using namespace gtg::net;
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    const auto received = [](const History& history) -> std::optional<double> {
+        const HistorySample* latest = history.Latest();
+        if (latest == nullptr || !latest->received_bytes_per_second) return std::nullopt;
+        return static_cast<double>(*latest->received_bytes_per_second);
+    };
+    const auto close_to = [](const std::optional<double> rate, const double expected) {
+        return rate.has_value() && *rate > expected * 0.999 && *rate < expected * 1.001;
+    };
+
+    // The shape the owner reported: a download that arrives in bursts. One
+    // 200 ms tick in three carries 20 MiB, 100 MiB/s and most of a gigabit
+    // link, and the other two carry nothing. A single tick reads that as 0 or
+    // 100; the trailing second holds one burst or two, so 20 or 40.
+    {
+        History history;
+        std::uint64_t bytes = 0;
+        for (int step = 0; step < 60; ++step) {
+            const std::uint64_t at = 10'000 + static_cast<std::uint64_t>(step) * 200;
+            if (step % 3 == 0) bytes += 20 * kMiB;
+            history.Record(at, {bytes, 0, at, 3});
+            if (step < 5) continue;
+            const auto rate = received(history);
+            Require(rate.has_value(), "a steady link reads on every tick");
+            Require(*rate >= 20.0 * kMiB && *rate <= 40.0 * kMiB,
+                    "bursts read as the second they arrived in, not as the tick");
+        }
+    }
+
+    // The window is the trailing second, not more. Traffic that starts from
+    // idle at 10 MiB/s reads as 4 after 400 ms and as 10 once a full second
+    // of it is inside the window.
+    {
+        History history;
+        for (std::uint64_t at = 0; at <= 2'000; at += 200) {
+            history.Record(at, {0, 0, at, 3});
+        }
+        std::uint64_t bytes = 0;
+        for (std::uint64_t at = 2'200; at <= 3'000; at += 200) {
+            bytes += 2 * kMiB;
+            history.Record(at, {bytes, 0, at, 3});
+            if (at == 2'400) {
+                Require(close_to(received(history), 4.0 * kMiB),
+                        "400 ms of traffic in a one-second window");
+            }
+        }
+        Require(close_to(received(history), 10.0 * kMiB), "and the full rate after a second");
+        // Ticks do not land every 200 ms exactly; the rate is over the time
+        // that actually passed.
+        for (const std::uint64_t step : {215ULL, 185ULL, 230ULL, 170ULL, 200ULL, 245ULL}) {
+            const std::uint64_t at = history.Latest()->monotonic_ms + step;
+            bytes += 10 * kMiB * step / 1000;
+            history.Record(at, {bytes, 0, at, 3});
+            Require(close_to(received(history), 10.0 * kMiB), "uneven ticks still read the rate");
+        }
+    }
+
+    // A route that moves to another adapter starts the window again: one hole
+    // at the switch, then the new adapter's own rate on the next tick rather
+    // than a second of holes.
+    {
+        History history;
+        for (std::uint64_t at = 0; at <= 1'000; at += 200) {
+            history.Record(at, {at * kMiB / 100, 0, at, 7});
+        }
+        history.Record(1'200, {900 * kMiB, 0, 1'200, 12});
+        Require(!received(history).has_value(), "a difference across adapters is a hole");
+        history.Record(1'400, {901 * kMiB, 0, 1'400, 12});
+        Require(close_to(received(history), 5.0 * kMiB),
+                "and the next reading is the new adapter alone");
+    }
+
+    // An adapter that resets inside the window. The counters come back past
+    // the old base within a tick, so the difference to it would pass every
+    // check RateBetween makes and still be a number the link never carried.
+    {
+        History history;
+        for (std::uint64_t at = 0; at <= 1'000; at += 200) {
+            history.Record(at, {1 * kMiB, 0, at, 3});
+        }
+        history.Record(1'200, {0, 0, 1'200, 3});
+        Require(!received(history).has_value(), "a counter that went backwards is a hole");
+        history.Record(1'400, {2 * kMiB, 0, 1'400, 3});
+        Require(close_to(received(history), 10.0 * kMiB),
+                "and the window restarts at the reset, not before it");
+    }
+
+    // A stalled tick: one hole, then readings again on the next tick.
+    {
+        History history;
+        std::uint64_t bytes = 0;
+        for (std::uint64_t at = 0; at <= 1'000; at += 200) {
+            bytes += 2 * kMiB;
+            history.Record(at, {bytes, 0, at, 3});
+        }
+        const std::uint64_t resumed = 1'000 + kMaximumGapMs + 1'000;
+        bytes += 2 * kMiB;
+        history.Record(resumed, {bytes, 0, resumed, 3});
+        Require(!received(history).has_value(), "a gap too long to describe now is a hole");
+        bytes += 2 * kMiB;
+        history.Record(resumed + 200, {bytes, 0, resumed + 200, 3});
+        Require(close_to(received(history), 10.0 * kMiB), "but only one");
+    }
+
+    // The adapter went away: the next reading has nothing to measure from.
+    {
+        History history;
+        for (std::uint64_t at = 0; at <= 1'000; at += 200) {
+            history.Record(at, {at * kMiB / 100, 0, at, 3});
+        }
+        history.Interrupt();
+        history.Record(1'200, {12 * kMiB, 0, 1'200, 3});
+        Require(!received(history).has_value(), "an interrupted window has no base");
+        history.Record(1'400, {13 * kMiB, 0, 1'400, 3});
+        Require(close_to(received(history), 5.0 * kMiB), "until the next reading");
+    }
 }
 
 void TestCompactSwapOnOverlap() {
@@ -4135,6 +4871,219 @@ void TestPresentationFreshnessUsesLatestValidGpuSample() {
             "old GPU presentation data must become unavailable");
 }
 
+// The reported case: no NVIDIA GPU, so no sample has a temperature, and the
+// OSD drew the CPU curve with no CPU number because the number was read from
+// the GPU sample.
+void TestPresentationReadingTakesCpuFromItsOwnSample() {
+    using gtg::telemetry::EvaluateFreshness;
+    using gtg::telemetry::PresentationReading;
+    std::deque<gtg::telemetry::Sample> cpu_only;
+    cpu_only.push_back({1'000, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                        std::nullopt, 12.0});
+    cpu_only.push_back({1'200, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                        std::nullopt, 15.0});
+    const auto no_gpu = EvaluateFreshness(cpu_only, 1'300);
+    Require(no_gpu.state == gtg::telemetry::FreshnessState::NoData,
+            "a machine without a GPU has no GPU presentation data");
+    const auto shown = PresentationReading(cpu_only, no_gpu, 1'300);
+    Require(shown.has_value() && shown->cpu_utilization_percent == 15.0,
+            "without a GPU, CPU shows its newest reading");
+    Require(!shown->temperature_c && !shown->power_w && !shown->gpu_utilization_percent &&
+                !shown->vram_utilization_percent,
+            "and no GPU reading is invented");
+    Require(!PresentationReading(cpu_only, EvaluateFreshness(cpu_only, 4'200), 4'200),
+            "without a GPU nothing dims it, so a CPU reading 3 s old is not shown");
+    Require(PresentationReading(cpu_only, EvaluateFreshness(cpu_only, 4'199), 4'199)
+                    ->cpu_utilization_percent == 15.0,
+            "and one just younger still is");
+
+    // With a GPU whose telemetry is late, the GPU readings stay those of the
+    // last GPU sample and CPU keeps up.
+    std::deque<gtg::telemetry::Sample> late_gpu;
+    late_gpu.push_back({1'000, 50.0, 100.0, 10.0, 9.5, 20.0, 5.0});
+    late_gpu.push_back({2'000, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                        std::nullopt, 40.0});
+    const auto late = PresentationReading(late_gpu, EvaluateFreshness(late_gpu, 2'100), 2'100);
+    Require(late && late->temperature_c == 50.0 && late->power_w == 100.0 &&
+                late->gpu_utilization_percent == 20.0,
+            "GPU readings come from the newest GPU sample");
+    Require(late->cpu_utilization_percent == 40.0, "CPU comes from its own newest sample");
+    // An old CPU reading is still shown beside a GPU sample: the caller's
+    // stale rule dims both.
+    const auto old = PresentationReading(late_gpu, EvaluateFreshness(late_gpu, 9'000), 9'000);
+    Require(old && old->cpu_utilization_percent == 40.0 && old->temperature_c == 50.0,
+            "beside a GPU sample the stale rule, not this one, handles age");
+
+    Require(!PresentationReading({}, EvaluateFreshness({}, 100), 100), "nothing, nothing shown");
+
+    // Windows' readings from a driver without a temperature sensor: no sample
+    // has a temperature, and GPU and VRAM must still show, each from its own
+    // newest sample under the same age rule.
+    std::deque<gtg::telemetry::Sample> no_sensor;
+    no_sensor.push_back({1'000, std::nullopt, std::nullopt, 12.5, 0.09, 3.0, 10.0});
+    no_sensor.push_back({1'200, std::nullopt, std::nullopt, 12.5, 0.09, 7.0, 11.0});
+    const auto windows = PresentationReading(no_sensor, EvaluateFreshness(no_sensor, 1'300), 1'300);
+    Require(windows && windows->gpu_utilization_percent == 7.0 &&
+                windows->vram_utilization_percent == 12.5 && windows->vram_used_gib == 0.09 &&
+                windows->cpu_utilization_percent == 11.0,
+            "without a temperature, GPU and VRAM come from their own newest sample");
+    Require(!windows->temperature_c && !windows->power_w, "and nothing else is invented");
+    Require(!PresentationReading(no_sensor, EvaluateFreshness(no_sensor, 4'200), 4'200),
+            "and none of them 3 s old is shown");
+}
+
+// The thread that reads Windows' own GPU readings. On this machine it opens a
+// hardware adapter and reads; on a runner with only Basic Render it opens
+// nothing and starts no thread. Either way Stop joins and clears.
+void TestWindowsGpuSamplerStartsAndStops() {
+    gtg::wingpu::Sampler sampler;
+    const gtg::wingpu::Sources sources = sampler.Start();
+    Require(sampler.Running() == sources.any(), "a thread only when there is something to read");
+    if (sources.any()) {
+        std::optional<gtg::wingpu::Reading> reading;
+        for (int i = 0; i < 50 && !reading; ++i) {
+            Sleep(50);
+            reading = sampler.TryLatest();
+        }
+        Require(reading.has_value(), "a reading within 2.5 s");
+        Require(reading->gpu_percent.has_value() == sources.gpu &&
+                    reading->memory.has_value() == sources.vram,
+                "the reading has what the sources said");
+        if (reading->gpu_percent) {
+            Require(*reading->gpu_percent >= 0.0 && *reading->gpu_percent <= 100.0,
+                    "GPU % is a percentage");
+        }
+        Require(!sampler.adapter_name().empty(), "the adapter has a name");
+    }
+    sampler.Stop();
+    Require(!sampler.Running() && !sampler.TryLatest(), "Stop joins and clears");
+}
+
+// Windows' own GPU readings, for a machine without an NVIDIA GPU. The numbers
+// are this machine's, read by the probe beside NVML on 2026-12-04: an RTX PRO
+// 6000 (23 engines, one local segment), the Ryzen's AMD iGPU (0.72 GiB carved
+// out) and Basic Render.
+void TestWindowsGpuRules() {
+    namespace wg = gtg::wingpu;
+    constexpr std::uint64_t kOneGiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t kOneMiB = 1024ULL * 1024ULL;
+    const std::array<wg::AdapterFacts, 3> machine{{{false, true, 94 * kOneGiB},
+                                                   {false, true, 736 * kOneMiB},
+                                                   {true, true, 0}}};
+    Require(wg::ChooseAdapter(machine) == 0u, "the discrete card wins over the iGPU");
+    const std::array<wg::AdapterFacts, 2> no_card{{{true, true, 0}, {false, true, 736 * kOneMiB}}};
+    Require(wg::ChooseAdapter(no_card) == 1u, "the iGPU when it is the only hardware adapter");
+    const std::array<wg::AdapterFacts, 1> vm{{{true, true, 0}}};
+    Require(!wg::ChooseAdapter(vm), "a VM's Basic Render is never chosen");
+    const std::array<wg::AdapterFacts, 1> display_only{{{false, false, kOneGiB}}};
+    Require(!wg::ChooseAdapter(display_only), "an adapter that does not render is not chosen");
+
+    // Running time in 100 ns units over one second (10,000,000 units).
+    const std::array<std::uint64_t, 3> before{100, 1'000, 50};
+    const std::array<std::uint64_t, 3> after{100 + 2'000'000, 1'000 + 5'000'000, 40};
+    const auto busiest = wg::BusiestNodePercent(before, after, 10'000'000);
+    Require(busiest && std::abs(*busiest - 50.0) < 1e-9,
+            "GPU % is the busiest engine; one that went backwards is skipped");
+    const std::array<std::uint64_t, 1> saturated_before{0};
+    const std::array<std::uint64_t, 1> saturated_after{20'000'000};
+    Require(wg::BusiestNodePercent(saturated_before, saturated_after, 10'000'000) == 100.0,
+            "never more than 100 %");
+    Require(!wg::BusiestNodePercent(before, saturated_after, 10'000'000),
+            "two sets of different sizes are not compared");
+    Require(!wg::BusiestNodePercent(before, after, 0), "no interval, no reading");
+
+    const std::array<wg::Segment, 3> card{{{190 * kOneGiB, 30 * kOneMiB, 30 * kOneMiB, true},
+                                           {94 * kOneGiB, 8 * kOneGiB, 17 * kOneGiB, false},
+                                           {1ULL << 54, 440 * kOneMiB, 440 * kOneMiB, true}}};
+    const auto memory = wg::DedicatedMemory(card, 94 * kOneGiB);
+    Require(memory && memory->used_bytes == 17 * kOneGiB && memory->total_bytes == 94 * kOneGiB,
+            "VRAM is what is resident in the local segments (NVML agreed: 17.40 vs 17.43 GiB)");
+    const auto unsized = wg::DedicatedMemory(card, 0);
+    Require(unsized && unsized->total_bytes == 94 * kOneGiB,
+            "without a dedicated size, the local segments' limits");
+    const std::array<wg::Segment, 2> apertures{{{190 * kOneGiB, 0, 0, true},
+                                                {1ULL << 54, 0, 0, true}}};
+    Require(!wg::DedicatedMemory(apertures, 0), "only apertures: no VRAM reading");
+
+    // The VRAM record's rule. An adapter with memory of its own
+    // reads it, exactly as before: the card's apertures hold 30 MiB and
+    // 440 MiB, and none of it is counted.
+    Require(wg::HasLocalMemory(card) && !wg::HasLocalMemory(apertures) &&
+                !wg::HasLocalMemory(std::span<const wg::Segment>{}),
+            "local memory is a segment that is not an aperture");
+    const wg::AdapterFacts card_facts{false, true, 94 * kOneGiB, 0, 152 * kOneGiB};
+    const auto card_vram = wg::AdapterMemory(card, card_facts);
+    Require(card_vram && card_vram->used_bytes == 17 * kOneGiB &&
+                card_vram->total_bytes == 94 * kOneGiB,
+            "a card is read as before; its shared pool is not its VRAM");
+    // The AMD iGPU here has a carve-out, so it stays on the dedicated rule:
+    // two local segments (0.24 and 0.49 GiB) beside three apertures.
+    const std::array<wg::Segment, 5> carve_out{{{245 * kOneMiB, 0, 10 * kOneMiB, false},
+                                                {502 * kOneMiB, 0, 40 * kOneMiB, false},
+                                                {3584 * kOneMiB, 0, 60 * kOneMiB, true},
+                                                {187 * kOneGiB, 0, 0, true},
+                                                {1ULL << 54, 0, 0, true}}};
+    const wg::AdapterFacts igpu_facts{false, true, 736 * kOneMiB, 0, 152 * kOneGiB};
+    const auto carved = wg::AdapterMemory(carve_out, igpu_facts);
+    Require(carved && carved->used_bytes == 50 * kOneMiB && carved->total_bytes == 736 * kOneMiB,
+            "an integrated GPU with a carve-out reads its carve-out");
+    // An adapter with no memory of its own, as the owner's Intel notebook is:
+    // Task Manager's GPU memory, every segment against the system pools.
+    const std::array<wg::Segment, 2> shared_only{{{16 * kOneGiB, 0, 2 * kOneGiB, true},
+                                                  {1ULL << 54, 0, 600 * kOneMiB, true}}};
+    const wg::AdapterFacts notebook{false, true, 0, 128 * kOneMiB, 16 * kOneGiB};
+    const auto shared = wg::AdapterMemory(shared_only, notebook);
+    Require(shared && shared->used_bytes == 2 * kOneGiB + 600 * kOneMiB &&
+                shared->total_bytes == 16 * kOneGiB + 128 * kOneMiB,
+            "no local memory: every segment, against dedicated plus shared system memory");
+    Require(!wg::AdapterMemory(shared_only, wg::AdapterFacts{false, true, 0, 0, 0}),
+            "no stated size: no reading rather than the apertures' limits");
+    Require(!wg::AdapterMemory(std::span<const wg::Segment>{}, notebook),
+            "no segments answered: no reading");
+
+    // Windows says which adapter is integrated (DXCore), and that widens the
+    // shared rule. The owner's Latitude, read by the probe on 2026-12-09: a
+    // 128 MiB local segment nothing is allocated from, 1.65 GiB in the
+    // apertures, and Task Manager showing 1.6 / 17.9 GB.
+    const std::array<wg::Segment, 4> latitude{{{128 * kOneMiB, 0, 0, false},
+                                               {4004 * kOneMiB, 0, 51 * kOneMiB, true},
+                                               {32215 * kOneMiB, 0, 31 * kOneMiB, true},
+                                               {1ULL << 54, 0, 1608 * kOneMiB, true}}};
+    wg::AdapterFacts intel{false, true, 128 * kOneMiB, 0, 18360 * kOneMiB};
+    const auto unanswered = wg::AdapterMemory(latitude, intel);
+    Require(!wg::SharesSystemMemory(latitude, intel) && unanswered && unanswered->used_bytes == 0 &&
+                unanswered->total_bytes == 128 * kOneMiB,
+            "when Windows does not answer, a local segment decides as before (0 of 0.12 GiB)");
+    intel.integrated = true;
+    const auto latitude_vram = wg::AdapterMemory(latitude, intel);
+    Require(wg::SharesSystemMemory(latitude, intel) && latitude_vram &&
+                latitude_vram->used_bytes == 1690 * kOneMiB &&
+                latitude_vram->total_bytes == 128 * kOneMiB + 18360 * kOneMiB,
+            "integrated: every segment, against its own memory and the system pools");
+    // The AMD iGPU here, which Windows also calls integrated: its carve-out is
+    // in use, so the total must hold it or the used bytes could pass it.
+    const wg::AdapterFacts amd_integrated{false, true, 736 * kOneMiB, 0, 152 * kOneGiB, true};
+    const auto amd_vram = wg::AdapterMemory(carve_out, amd_integrated);
+    Require(amd_vram && amd_vram->used_bytes == 110 * kOneMiB &&
+                amd_vram->total_bytes == 736 * kOneMiB + 152 * kOneGiB,
+            "a carve-out in use counts in the used bytes and in the total");
+    const wg::AdapterFacts discrete{false, true, 94 * kOneGiB, 0, 152 * kOneGiB, false};
+    const auto discrete_vram = wg::AdapterMemory(card, discrete);
+    Require(!wg::SharesSystemMemory(card, discrete) && discrete_vram &&
+                discrete_vram->used_bytes == 17 * kOneGiB &&
+                discrete_vram->total_bytes == 94 * kOneGiB,
+            "a card Windows calls discrete is read exactly as before");
+    const wg::AdapterFacts said_discrete{false, true, 0, 128 * kOneMiB, 16 * kOneGiB, false};
+    Require(wg::SharesSystemMemory(shared_only, said_discrete),
+            "Windows' answer only widens: no segment of its own still shares system memory");
+    Require(!wg::SharesSystemMemory(std::span<const wg::Segment>{}, amd_integrated),
+            "no segments answered: nothing shared to count");
+
+    Require(wg::TemperatureC(496) == 49.6, "tenths of a degree");
+    Require(!wg::TemperatureC(0), "zero is a driver without the sensor");
+    Require(!wg::TemperatureC(2'000), "200 C is not a reading");
+}
+
 void TestPresentationFreshnessRecoversWithNewGpuSample() {
     std::deque<gtg::telemetry::Sample> samples;
     samples.push_back({1'000, 50.0, 100.0, 10.0, 9.5, 20.0, 5.0});
@@ -4240,7 +5189,7 @@ void TestHiddenWindowSnapshotCanBeEncoded() {
     Require(IsWindowVisible(window) == FALSE, "snapshot test window must remain hidden");
 
     const std::filesystem::path path = std::filesystem::temp_directory_path() /
-        L"GpuThermalGuard-hidden-snapshot-test.png";
+        std::format(L"GpuThermalGuard-hidden-snapshot-test-{}.png", GetCurrentProcessId());
     std::error_code error;
     std::filesystem::remove(path, error);
     const auto result = gtg::snapshot::CaptureWindowToPng(window, path);
@@ -4259,7 +5208,7 @@ void TestHiddenWindowSnapshotCanBeEncoded() {
     ShowWindow(window, SW_HIDE);
     Require(IsIconic(window) != FALSE, "snapshot test window must retain minimized state");
     const std::filesystem::path minimized_path = std::filesystem::temp_directory_path() /
-        L"GpuThermalGuard-minimized-snapshot-test.png";
+        std::format(L"GpuThermalGuard-minimized-snapshot-test-{}.png", GetCurrentProcessId());
     std::filesystem::remove(minimized_path, error);
     const auto minimized_result = gtg::snapshot::CaptureWindowToPng(window, minimized_path);
     Require(static_cast<bool>(minimized_result),
@@ -4641,6 +5590,57 @@ void TestTopAppDetails() {
     Require(idle.pid == 0, "a process holding nothing is nobody's representative");
 }
 
+// A file this process maps and reads, as a server maps its model rather than
+// reading it into memory of its own. Nothing is written: the pages read past
+// the file's valid data are zeros, and they are in the working set all the
+// same.
+class MappedFile {
+public:
+    explicit MappedFile(const std::uint64_t bytes) : bytes_(bytes) {
+        wchar_t folder[MAX_PATH]{};
+        wchar_t path[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, folder) == 0 || GetTempFileNameW(folder, L"gtg", 0, path) == 0) {
+            return;
+        }
+        file_ = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER end{};
+        end.QuadPart = static_cast<LONGLONG>(bytes);
+        if (!SetFilePointerEx(file_, end, nullptr, FILE_BEGIN) || !SetEndOfFile(file_)) return;
+        mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (mapping_ == nullptr) return;
+        view_ = static_cast<const volatile std::uint8_t*>(
+            MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
+        if (view_ == nullptr) return;
+        std::uint8_t sum = 0;
+        for (std::uint64_t at = 0; at < bytes; at += 4096)
+            sum = static_cast<std::uint8_t>(sum + view_[at]);
+        touched_ = sum == 0;
+    }
+
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+
+    ~MappedFile() {
+        if (view_ != nullptr) UnmapViewOfFile(const_cast<const std::uint8_t*>(view_));
+        if (mapping_ != nullptr) CloseHandle(mapping_);
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    }
+
+    // Mapped, and every page read.
+    [[nodiscard]] bool Resident() const noexcept { return touched_; }
+
+    [[nodiscard]] std::uint64_t Bytes() const noexcept { return bytes_; }
+
+private:
+    std::uint64_t bytes_;
+    HANDLE file_{INVALID_HANDLE_VALUE};
+    HANDLE mapping_{};
+    const volatile std::uint8_t* view_{};
+    bool touched_{};
+};
+
 // A process's private bytes from what Windows filled in. A Windows that does
 // not know the larger structure still succeeds and reports the size it filled;
 // its private working set is then not a reading, and the commit charge is.
@@ -4648,6 +5648,7 @@ void TestTopAppMemoryCounters() {
     using gtg::topapp::MemoryCountersEx2;
     using gtg::topapp::MemoryCountersRequest;
     using gtg::topapp::PrivateBytes;
+    using gtg::topapp::ShareableBytes;
 
     const auto filled = [](const DWORD cb, const SIZE_T commit, const SIZE_T working) {
         MemoryCountersEx2 counters = MemoryCountersRequest();
@@ -4681,6 +5682,54 @@ void TestTopAppMemoryCounters() {
             "this process's counters");
     const auto bytes = PrivateBytes(self);
     Require(bytes.has_value() && *bytes > 0, "this process holds private memory");
+
+    // The rest of the working set: what is not the private bytes above.
+    const auto working = [](MemoryCountersEx2 counters, const SIZE_T bytes) {
+        counters.base.WorkingSetSize = bytes;
+        return counters;
+    };
+    Require(ShareableBytes(working(filled(ex2, 9'000, 4'000), 10'000)) == 6'000u,
+            "the working set beyond the private working set");
+    Require(ShareableBytes(working(filled(ex2, 9'000, 4'000), 4'000)) == 0u,
+            "a working set all private shares nothing");
+    Require(ShareableBytes(working(filled(ex2, 9'000, 4'000), 3'000)) == 0u,
+            "counters read at different moments never make a negative part");
+    Require(
+        ShareableBytes(working(filled(ex, 9'000, request.private_working_set), 12'000)) == 3'000u,
+        "an older Windows: beyond the commit charge, which stands in for the private part");
+    Require(ShareableBytes(working(filled(ex, 9'000, request.private_working_set), 5'000)) == 0u,
+            "and nothing where the commit charge is larger");
+    Require(ShareableBytes(
+                working(filled(sizeof(PROCESS_MEMORY_COUNTERS), 9'000, 4'000), 12'000)) == 0u,
+            "too little filled to know the private part: nothing");
+
+    // A real mapping: in this process's working set, none of it private.
+    constexpr std::uint64_t kMapped = 64ULL << 20;
+    const MappedFile mapped(kMapped);
+    Require(mapped.Resident(), "a file mapped and read");
+    MemoryCountersEx2 reading = MemoryCountersRequest();
+    Require(K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                    reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&reading),
+                                    sizeof(reading)) != FALSE,
+            "this process's counters with the file mapped");
+    Require(ShareableBytes(reading) >= kMapped, "a mapped file is in the shareable part, whole");
+
+    // An app: its processes' private memory added, the largest shareable
+    // part once.
+    gtg::topapp::AppMemory none;
+    Require(none.Bytes() == 0u, "an app with no process holds nothing");
+    gtg::topapp::AppMemory server;
+    server.Add(150, 106'660);
+    Require(server.Bytes() == 106'810u, "a server and the model it maps");
+    gtg::topapp::AppMemory browser;
+    for (int i = 0; i < 3; ++i)
+        browser.Add(100, 80);
+    Require(browser.Bytes() == 380u, "three processes of one app: their DLLs counted once");
+    gtg::topapp::AppMemory mixed;
+    mixed.Add(10, 50);
+    mixed.Add(20, 5);
+    mixed.Add(30, 20);
+    Require(mixed.Bytes() == 110u, "the largest shareable part, whichever process holds it");
 }
 
 // A process's working directory: made one way, refused when it is not a place,
@@ -4930,7 +5979,8 @@ void TestOsdDetails() {
     Require(hit(full.columns[2]) == details::Hit{details::Target::Sort, Column::Cpu},
             "the CPU heading sorts by CPU");
     Require(hit(full.name).target == details::Target::Name, "the app heading switches its view");
-    Require(hit(details::RowAt(full, 3)).target == details::Target::None, "a row is not a control");
+    Require(hit(details::RowAt(full, 3)) == details::Hit{details::Target::Row, Column::Gpu, 3},
+            "a row is a row press, not a control");
 
     // The rows the pointer finds: their band, across the width.
     {
@@ -5194,8 +6244,11 @@ void TestTopAppSamplerDetails() {
     // This process made busy enough to be listed: its CPU representative is
     // itself, with the directory it works in, read through the sampler's own
     // token handling -- elevated, the thread's privileged copy is stepped out
-    // of for the read.
+    // of for the read. It also maps a file, as a server maps its model: its
+    // RAM holds the file though none of the file is private memory.
     {
+        const MappedFile mapped(512ULL << 20);
+        Require(mapped.Resident(), "a file mapped and read, as a model is");
         std::atomic<bool> spinning{true};
         std::vector<std::thread> spinners;
         for (int i = 0; i < 4; ++i) {
@@ -5221,6 +6274,15 @@ void TestTopAppSamplerDetails() {
             spinner.join();
         Require(found.has_value(), "this process, busy, is listed as its own representative");
         const gtg::topapp::Representative& who = *listed_self(*found);
+        const auto own_row = std::find_if(
+            found->details->rows.begin(), found->details->rows.end(),
+            [&](const gtg::topapp::DetailsRow& row) {
+                return row.representatives[static_cast<std::size_t>(Record::Cpu)].pid == self;
+            });
+        Require(own_row != found->details->rows.end(), "this process's row");
+        const auto& own_ram = own_row->values[static_cast<std::size_t>(Record::Ram)];
+        Require(own_ram.has_value() && *own_ram >= static_cast<double>(mapped.Bytes()),
+                "its RAM holds the file it maps");
         wchar_t here[MAX_PATH]{};
         wchar_t image[MAX_PATH]{};
         wchar_t windows[MAX_PATH]{};
@@ -5232,6 +6294,15 @@ void TestTopAppSamplerDetails() {
                 "with the directory it works in");
         Require(who.folder == gtg::topapp::FolderOf(who.directory, image, windows),
                 "and that directory's folder by the rule");
+        FILETIME creation{};
+        FILETIME exit{};
+        FILETIME kernel{};
+        FILETIME user{};
+        Require(GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user) != FALSE,
+                "this process's creation time");
+        Require(who.created == ((static_cast<std::uint64_t>(creation.dwHighDateTime) << 32) |
+                                creation.dwLowDateTime),
+                "with its creation time, so ending it is checked against the one listed");
     }
 
     // The network column needs Administrator for its trace. Without it the
@@ -5789,6 +6860,75 @@ void TestTopAppPdhInstance() {
     Require(!ParseInstance(L"pid_99999999999_luid_0x00000000_0x0001E692", id), "too long a pid");
     Require(!ParseInstance(L"pid_1_luid_0x0000", id), "a cut-off LUID");
     Require(!ParseInstance(L"pid_1_luid_zz00000000_0x0001E692_phys_0", id), "a malformed LUID");
+}
+
+// Which adapter Details and the alert names read. Before this rule, a machine
+// without NVIDIA had no GPU or VRAM per app at all.
+void TestTopAppAdapterChoice() {
+    namespace wg = gtg::wingpu;
+    using gtg::topapp::AdapterSource;
+    using gtg::topapp::ChooseAdapterSource;
+    constexpr std::uint64_t kOneGiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t kOneMiB = 1024ULL * 1024ULL;
+
+    Require(ChooseAdapterSource(1) == AdapterSource::Nvidia, "one NVIDIA adapter: that one");
+    Require(ChooseAdapterSource(2) == AdapterSource::None &&
+                ChooseAdapterSource(3) == AdapterSource::None,
+            "several: none, never a guess, and never the iGPU beside them");
+    Require(ChooseAdapterSource(0) == AdapterSource::Windows,
+            "none at all: the adapter Windows' own readings come from");
+
+    // The LUID as PDH spells it, which is what instances are matched against.
+    gtg::topapp::InstanceId id;
+    Require(gtg::topapp::ParseInstance(
+                L"pid_42_luid_0x00000000_0x00020797_phys_0_eng_0_engtype_3D", id) &&
+                gtg::topapp::EqualsFolded(id.luid, gtg::topapp::PdhLuid(0, 0x00020797)),
+            "a D3DKMT LUID matches PDH's instance names");
+    Require(gtg::topapp::PdhLuid(8, 0x4009A4EF) == L"0x00000008_0x4009a4ef",
+            "both halves, eight digits each");
+    Require(gtg::topapp::PdhLuid(-1, 1) == L"0xffffffff_0x00000001",
+            "the high half as the unsigned bits PDH prints");
+
+    // No memory of its own: the record's total, and shared memory per app.
+    const std::array<wg::Segment, 2> shared_only{{{16 * kOneGiB, 0, 2 * kOneGiB, true},
+                                                  {1ULL << 54, 0, 0, true}}};
+    const auto notebook = gtg::topapp::WindowsGpuAdapter(
+        0, 0x1234, shared_only, wg::AdapterFacts{false, true, 0, 128 * kOneMiB, 16 * kOneGiB});
+    Require(notebook.source == gtg::topapp::GpuAdapter::Source::Windows &&
+                notebook.luid == L"0x00000000_0x00001234",
+            "the Windows adapter by its LUID");
+    Require(notebook.shared_memory && notebook.memory_bytes == 16 * kOneGiB + 128 * kOneMiB,
+            "Details' VRAM total is the record's, and apps' shared memory counts");
+
+    // A carve-out reads as dedicated, per app as in the record.
+    const std::array<wg::Segment, 2> carve_out{{{502 * kOneMiB, 0, 40 * kOneMiB, false},
+                                                {3584 * kOneMiB, 0, 60 * kOneMiB, true}}};
+    const auto amd = gtg::topapp::WindowsGpuAdapter(
+        0, 0x20797, carve_out, wg::AdapterFacts{false, true, 736 * kOneMiB, 0, 152 * kOneGiB});
+    Require(!amd.shared_memory && amd.memory_bytes == 736 * kOneMiB && !amd.integrated,
+            "an adapter with local memory Windows says nothing about adds no shared memory");
+
+    // Windows calls it integrated: per app, dedicated and shared, as Task
+    // Manager's Details tab shows the Latitude's apps (0 K dedicated, all of it
+    // shared), against the record's total.
+    const auto amd_integrated = gtg::topapp::WindowsGpuAdapter(
+        0, 0x215A4, carve_out,
+        wg::AdapterFacts{false, true, 736 * kOneMiB, 0, 152 * kOneGiB, true});
+    Require(amd_integrated.shared_memory &&
+                amd_integrated.memory_bytes == 736 * kOneMiB + 152 * kOneGiB &&
+                amd_integrated.integrated == true,
+            "an integrated adapter's apps count shared memory, against the record's total");
+    const auto said_discrete = gtg::topapp::WindowsGpuAdapter(
+        0, 0x1DCFD, carve_out,
+        wg::AdapterFacts{false, true, 736 * kOneMiB, 0, 152 * kOneGiB, false});
+    Require(!said_discrete.shared_memory && said_discrete.integrated == false,
+            "one Windows calls discrete adds none");
+
+    // Segments not answered: GPU per app still, VRAM not.
+    const auto unanswered = gtg::topapp::WindowsGpuAdapter(
+        0, 1, std::span<const wg::Segment>{}, wg::AdapterFacts{false, true, 0, 0, 16 * kOneGiB});
+    Require(!unanswered.shared_memory && unanswered.memory_bytes == 0,
+            "no segments: no VRAM total and no shared counter");
 }
 
 void TestTopAppBoard() {
@@ -6638,6 +7778,60 @@ void TestPeerLoopback() {
             "both online");
     Require(a_hears_b->hosts[0].endpoint && a_hears_b->hosts[0].endpoint->port == joined->port,
             "the issuer learned the joiner's port from its datagrams");
+#ifdef GTG_FEATURE_CKP
+    {
+        // Work goes out after the state while it names a job and is fresh;
+        // empty for a few rounds once it names none; and not at all after that.
+        HostWork work;
+        work.entries.push_back({WorkBit(Record::Gpu), WorkState::Ready, L"Model server"});
+        const auto await_work = [&](const auto ready, const std::uint64_t publish_at_offset) {
+            const std::uint64_t deadline = GetTickCount64() + 5'000;
+            while (GetTickCount64() < deadline) {
+                a.Publish(from_a);
+                b.Publish(from_b);
+                b.PublishWork(work, GetTickCount64() - publish_at_offset);
+                if (auto table = a.TryRead();
+                    table && table->hosts.size() == 1 && ready(table->hosts[0])) {
+                    return std::optional<HostRow>(table->hosts[0]);
+                }
+                Sleep(20);
+            }
+            return std::optional<HostRow>();
+        };
+        const auto named = await_work(
+            [&](const HostRow& row) { return row.work && row.work->entries == work.entries; }, 0);
+        Require(named && named->work_ms != 0, "the issuer receives the joiner's work");
+        work.entries.clear();
+        const auto quiet =
+            await_work([](const HostRow& row) { return row.work && row.work->entries.empty(); }, 0);
+        Require(quiet.has_value(), "once no job is named, empty work follows");
+        // Named again, but published long ago: a UI that stopped publishing
+        // names nothing, and the empty rounds run out.
+        work.entries.push_back({WorkBit(Record::Cpu), WorkState::Running, L"Old"});
+        std::uint64_t last_ms = quiet->work_ms;
+        std::uint64_t still_since = GetTickCount64();
+        bool named_again = false;
+        const std::uint64_t until = GetTickCount64() + 5'500;
+        while (GetTickCount64() < until) {
+            a.Publish(from_a);
+            b.Publish(from_b);
+            b.PublishWork(work, GetTickCount64() - 10'000);
+            if (auto table = a.TryRead(); table && table->hosts.size() == 1) {
+                const HostRow& row = table->hosts[0];
+                if (row.work && !row.work->entries.empty()) named_again = true;
+                if (row.work_ms != last_ms) {
+                    last_ms = row.work_ms;
+                    still_since = GetTickCount64();
+                }
+            }
+            Sleep(20);
+        }
+        Require(!named_again, "stale work is never sent");
+        Require(GetTickCount64() - still_since >= 1'500,
+                "and after the empty rounds, no work is sent at all");
+        b.PublishWork({}, GetTickCount64());
+    }
+#endif
 
     // A second code holder after it was spent, and a GTG's own code.
     Link c;
@@ -6897,10 +8091,13 @@ void TestTinyDescribeBar() {
     bar = tiny::DescribeBar(compact::Metric::Network, in);
     Require(close_to(bar.level, 0.5) && !bar.tick && !bar.raised, "network against a peak of 1");
     Require(!tiny::DescribeBar(compact::Metric::Fps, in).level, "no FPS, no bar");
-    in.fps = tiny::FpsStability{30.0, 60.0, -0.5, tiny::FpsLevel(-0.5), tiny::Severity::Alarm};
+    in.fps = tiny::FpsStability{30.0, 60.0, -0.5, tiny::FpsLevel(-0.5)};
     bar = tiny::DescribeBar(compact::Metric::Fps, in);
-    Require(bar.raised && bar.alarm && close_to(bar.tick, tiny::kFpsReferenceLevel),
-            "FPS far from steady raises and turns white");
+    Require(!bar.raised && close_to(bar.level, tiny::FpsLevel(-0.5)) &&
+                close_to(bar.tick, tiny::kFpsReferenceLevel),
+            "FPS far from steady shows how far, and never warns");
+    in.fps = tiny::FpsStability{90.0, 60.0, 0.5, tiny::FpsLevel(0.5)};
+    Require(!tiny::DescribeBar(compact::Metric::Fps, in).raised, "nor when it leaps");
 }
 
 void TestHostsBridge() {
@@ -6910,8 +8107,7 @@ void TestHostsBridge() {
     local.bars.power_w = 300.0;
     local.bars.cpu_percent = 95.0;
     local.bars.top_app_alerts = gtg::topapp::Bit(gtg::topapp::Record::Cpu);
-    local.bars.fps =
-        tiny::FpsStability{60.0, 60.0, 0.0, tiny::FpsLevel(0.0), tiny::Severity::Steady};
+    local.bars.fps = tiny::FpsStability{60.0, 60.0, 0.0, tiny::FpsLevel(0.0)};
     local.network_received = 1'000.0;
     local.network_sent = 250.0;
     local.bars.network_bytes_per_second = 1'000.0;
@@ -6931,6 +8127,10 @@ void TestHostsBridge() {
     Require(network.value == 1'000.0F && network.value2 == 250.0F && network.level == 0.5F,
             "network carries both directions");
     Require(fps.value == 60.0F && !fps.raised && fps.level, "a steady FPS");
+    local.bars.fps = tiny::FpsStability{30.0, 60.0, -0.5, tiny::FpsLevel(-0.5)};
+    const auto unsteady = hosts::Build(local).records[static_cast<std::size_t>(Record::Fps)];
+    Require(unsteady.value == 30.0F && !unsteady.raised && !unsteady.alarm,
+            "an unsteady FPS is sent with its reading, and with no warning");
     Require(!state.records[static_cast<std::size_t>(Record::Vram)].value &&
                 !state.records[static_cast<std::size_t>(Record::Ram)].level,
             "what this machine does not read is not sent as zero");
@@ -7406,6 +8606,512 @@ void TestHostsLogWriter() {
     fs::remove_all(dir, ignored);
 }
 
+// --- Ending a process from Details ----------------------------------------
+
+// Every answer the sequence asks for, given by the test, and every question
+// it asked, in order.
+class FakeEndOs final : public gtg::endtask::Os {
+public:
+    Opened opened{Opened::Ok};
+    gtg::endtask::Facts facts{false, false, true, false, L"C:\\apps\\app.exe"};
+    int windows{1};
+    std::vector<Waited> waits;
+    bool hung{};
+    Terminated terminated{Terminated::Ok};
+    std::vector<std::string> calls;
+
+    Opened Open(const gtg::endtask::Target&) override {
+        calls.emplace_back("open");
+        return opened;
+    }
+
+    gtg::endtask::Facts Inspect() override {
+        calls.emplace_back("inspect");
+        return facts;
+    }
+
+    int AskToClose() override {
+        calls.emplace_back("ask");
+        return windows;
+    }
+
+    Waited Wait(const std::uint32_t ms) override {
+        calls.push_back("wait:" + std::to_string(ms));
+        if (waits.empty()) return Waited::TimedOut;
+        const Waited next = waits.front();
+        waits.erase(waits.begin());
+        return next;
+    }
+
+    bool Hung() override {
+        calls.emplace_back("hung");
+        return hung;
+    }
+
+    Terminated Terminate() override {
+        calls.emplace_back("terminate");
+        return terminated;
+    }
+};
+
+void TestEndTaskRules() {
+    using gtg::endtask::Facts;
+    using gtg::endtask::Mode;
+    using gtg::endtask::Outcome;
+    using gtg::endtask::Refusal;
+    using Calls = std::vector<std::string>;
+    const gtg::endtask::Target target{4242, 133'000'000'000'000'000ULL, L"App"};
+
+    // What is never ended, the first reason winning.
+    Require(gtg::endtask::RefusalOf({false, false, true, false, L"C:\\a.exe"}) == Refusal::None,
+            "an ordinary program is not refused");
+    Require(gtg::endtask::RefusalOf({true, true, true, false, {}}) == Refusal::Gtg,
+            "GTG's own process, first");
+    Require(gtg::endtask::RefusalOf({false, true, true, false, {}}) == Refusal::Critical,
+            "a critical process");
+    Require(gtg::endtask::RefusalOf({false, false, false, false, {}}) == Refusal::NoImage,
+            "a process with no executable");
+    Require(gtg::endtask::RefusalOf({false, false, true, true, {}}) == Refusal::Shell,
+            "the desktop shell");
+
+    const auto run = [&](FakeEndOs& os, const Mode mode = Mode::Polite) {
+        return gtg::endtask::Run(os, target, mode);
+    };
+    {
+        FakeEndOs os;
+        os.opened = FakeEndOs::Opened::Gone;
+        Require(run(os).outcome == Outcome::Gone && os.calls == Calls{"open"},
+                "a process that is not there, or not the one chosen, is sent nothing");
+    }
+    {
+        FakeEndOs os;
+        os.opened = FakeEndOs::Opened::Denied;
+        Require(run(os).outcome == Outcome::Denied && os.calls == Calls{"open"},
+                "one that cannot be checked is sent nothing");
+    }
+    for (const Facts& facts :
+         {Facts{true, false, true, false, {}}, Facts{false, true, true, false, {}},
+          Facts{false, false, false, false, {}}, Facts{false, false, true, true, {}}}) {
+        FakeEndOs os;
+        os.facts = facts;
+        const auto report = run(os, Mode::Force);
+        Require(report.outcome == Outcome::Refused &&
+                    report.refusal == gtg::endtask::RefusalOf(facts) &&
+                    os.calls == (Calls{"open", "inspect"}),
+                "a refused process is neither asked nor forced, even when Force is pressed");
+    }
+    {
+        FakeEndOs os;
+        os.waits = {FakeEndOs::Waited::Exited};
+        const auto report = run(os);
+        Require(report.outcome == Outcome::Closed && !report.forced && report.asked == 1 &&
+                    os.calls == (Calls{"open", "inspect", "ask", "wait:5000"}),
+                "asked, it closed within the polite wait");
+        Require(report.image == L"C:\\apps\\app.exe", "the image is kept for the log");
+    }
+    {
+        FakeEndOs os;
+        os.hung = false;
+        const auto report = run(os);
+        Require(report.outcome == Outcome::StillOpen && !report.forced &&
+                    os.calls == (Calls{"open", "inspect", "ask", "wait:5000", "hung"}),
+                "a responsive app that stayed open is never forced on its own");
+    }
+    {
+        FakeEndOs os;
+        os.hung = true;
+        os.waits = {FakeEndOs::Waited::TimedOut, FakeEndOs::Waited::Exited};
+        const auto report = run(os);
+        Require(report.outcome == Outcome::Ended && report.forced &&
+                    os.calls == (Calls{"open", "inspect", "ask", "wait:5000", "hung", "terminate",
+                                       "wait:3000"}),
+                "a hung window is forced after the polite wait");
+    }
+    {
+        FakeEndOs os;
+        os.windows = 0;
+        os.waits = {FakeEndOs::Waited::Exited};
+        const auto report = run(os);
+        Require(report.outcome == Outcome::Ended && report.asked == 0 &&
+                    os.calls == (Calls{"open", "inspect", "ask", "terminate", "wait:3000"}),
+                "with no window to ask, it is forced without waiting");
+    }
+    {
+        FakeEndOs os;
+        os.waits = {FakeEndOs::Waited::Cancelled};
+        os.hung = true;
+        const auto report = run(os);
+        Require(report.outcome == Outcome::Abandoned && !report.forced &&
+                    os.calls == (Calls{"open", "inspect", "ask", "wait:5000"}),
+                "a cancel during the polite wait never leads to a force");
+    }
+    {
+        FakeEndOs os;
+        os.waits = {FakeEndOs::Waited::Exited};
+        const auto report = run(os, Mode::Force);
+        Require(report.outcome == Outcome::Ended && report.asked == 0 &&
+                    os.calls == (Calls{"open", "inspect", "terminate", "wait:3000"}),
+                "Force skips the polite request");
+    }
+    {
+        FakeEndOs os;
+        os.windows = 0;
+        os.terminated = FakeEndOs::Terminated::Denied;
+        const auto report = run(os);
+        Require(report.outcome == Outcome::Denied && !report.forced,
+                "Windows refusing the end is reported as such");
+    }
+    {
+        FakeEndOs os;
+        os.windows = 0;
+        os.waits = {FakeEndOs::Waited::TimedOut};
+        Require(run(os).outcome == Outcome::Stuck, "forced and still there: held by the system");
+    }
+    {
+        FakeEndOs os;
+        os.windows = 0;
+        os.waits = {FakeEndOs::Waited::Cancelled};
+        const auto report = run(os);
+        Require(report.outcome == Outcome::Abandoned && report.forced,
+                "a cancel after the force says so");
+    }
+    {
+        FakeEndOs os;
+        os.hung = true;
+        (void)gtg::endtask::Run(os, target, Mode::Polite, {1234, 567});
+        Require(os.calls ==
+                    (Calls{"open", "inspect", "ask", "wait:1234", "hung", "terminate", "wait:567"}),
+                "the waits are the ones given");
+    }
+
+    Require(gtg::endtask::FileNameOf(L"C:\\Tools\\GTG\\GpuThermalGuard.exe") ==
+                    L"GpuThermalGuard.exe" &&
+                gtg::endtask::FileNameOf(L"app.exe") == L"app.exe",
+            "a path's file name");
+    Require(gtg::endtask::IsImagePath(L"C:\\Windows\\explorer.exe") &&
+                gtg::endtask::IsImagePath(L"\\\\server\\share\\app.exe") &&
+                !gtg::endtask::IsImagePath(L"Registry") && !gtg::endtask::IsImagePath(L"") &&
+                !gtg::endtask::IsImagePath(L"C:\\"),
+            "an executable is a path to a file; the kernel's processes have none");
+    Require(gtg::endtask::LogText(L"a\"b\nc") == L"a'b?c", "a log field cannot be broken out of");
+    Require(gtg::endtask::kWorkBudgetMs > gtg::endtask::kPoliteWaitMs + gtg::endtask::kForceWaitMs,
+            "the indicator's budget covers both waits");
+    Require(gtg::endtask::SameFileName(L"GpuThermalGuard.exe", L"gputhermalguard.EXE") &&
+                !gtg::endtask::SameFileName(L"GpuThermalGuard.exe", L"GpuThermalGuardProbe.exe") &&
+                !gtg::endtask::SameFileName(L"", L""),
+            "file names compare as the file system does");
+}
+
+void TestOsdDetailsSelection() {
+    namespace details = gtg::tray::details;
+    using gtg::topapp::Column;
+    using details::Action;
+
+    Require(details::ControlOf(Column::Ram, false, false) == Action::Reclaim &&
+                details::ControlOf(Column::Network, false, false) == Action::Latency &&
+                details::ControlOf(Column::Gpu, false, false) == Action::None,
+            "with nothing selected, the column's own action");
+    Require(details::ControlOf(Column::Ram, true, false) == Action::End &&
+                details::ControlOf(Column::Gpu, true, false) == Action::End,
+            "with a row selected, End, in every column");
+    Require(details::ControlOf(Column::Cpu, true, true) == Action::Force &&
+                details::ControlOf(Column::Cpu, false, true) == Action::None,
+            "Force only for a selection whose app stayed open");
+    Require(details::Ends(Action::End) && details::Ends(Action::Force) &&
+                !details::Ends(Action::Reclaim) && !details::Ends(Action::None),
+            "End and Force end processes");
+
+    const auto row = [](const wchar_t* name, const std::uint32_t pid, const std::uint64_t created,
+                        const double cpu) {
+        gtg::topapp::DetailsRow r;
+        r.name = name;
+        r.processes = 1;
+        for (auto& value : r.values)
+            value = 0.0;
+        r.values[static_cast<std::size_t>(Column::Cpu)] = cpu;
+        r.values[static_cast<std::size_t>(Column::Ram)] = cpu;
+        auto& who = r.representatives[static_cast<std::size_t>(Column::Cpu)];
+        who.pid = pid;
+        who.created = created;
+        who.directory = L"D:\\work";
+        r.representatives[static_cast<std::size_t>(Column::Ram)] = who;
+        return r;
+    };
+    gtg::topapp::Details table;
+    table.available = table.measured = 0x1F;
+    table.rows = {row(L"Python", 100, 11, 50.0), row(L"Edge", 200, 22, 20.0)};
+
+    Require(!details::SelectionOf(row(L"x", 0, 1, 1.0), Column::Cpu) &&
+                !details::SelectionOf(row(L"x", 7, 0, 1.0), Column::Cpu),
+            "a process that cannot be checked -- no id, or no creation time -- cannot be selected");
+    const auto python = details::SelectionOf(table.rows[0], Column::Cpu);
+    Require(python && python->pid == 100 && python->created == 11 && python->name == L"Python" &&
+                python->directory == L"D:\\work",
+            "a row selects the process it names for the sorted column");
+    Require(!details::SelectionOf(table.rows[0], Column::Gpu),
+            "a column it holds none of names no process");
+
+    auto listed = details::Listed(&table, Column::Cpu, 10);
+    Require(details::PlaceOf(table, listed, *python) == 0, "drawn where the table lists it");
+    // The next table re-sorts: the selection follows the process, not the place.
+    table.rows[0].values[static_cast<std::size_t>(Column::Cpu)] = 5.0;
+    listed = details::Listed(&table, Column::Cpu, 10);
+    Require(listed.size() == 2 && table.rows[listed[0]].name == L"Edge" &&
+                details::PlaceOf(table, listed, *python) == 1,
+            "after a re-sort, the same process in its new place");
+    // Another process of the app now holds the most CPU; this one still holds
+    // the most RAM, so the row still names it.
+    table.rows[0].representatives[static_cast<std::size_t>(Column::Cpu)] = {300, L"", L"", 33};
+    Require(details::Names(table.rows[0], *python) && details::PlaceOf(table, listed, *python) == 1,
+            "kept while its row names it in any column");
+    table.rows[0].representatives[static_cast<std::size_t>(Column::Ram)] = {300, L"", L"", 33};
+    Require(
+        !details::Names(table.rows[0], *python) && details::PlaceOf(table, listed, *python) == -1,
+        "dropped once no listed row names it");
+    // The same id with another creation time is another process.
+    gtg::topapp::Representative reused{100, L"", L"", 99};
+    Require(!python->Is(reused), "an id given to a later process is not the selection");
+    Require(details::SelectionLead(*python) == L"PID 100 · " &&
+                details::SelectionLead({7, 1, L"x", L""}) == L"PID 7",
+            "the footer names the selected process as it names a hovered one");
+
+    // A press anywhere in the rows' band is a row press: a row, or the space
+    // under them, which clears the selection.
+    const auto full = details::MakeGeometry(388.0F, 330.0F, 10);
+    const auto third = details::RowAt(full, 2);
+    const auto hit =
+        details::HitTest(full, third.x + third.width / 2.0F, third.y + third.height / 2.0F, false);
+    Require(hit.target == details::Target::Row && hit.row == 2, "the third row");
+    const auto short_window = details::MakeGeometry(388.0F, 181.0F, 10);
+    const float under = details::RowAt(short_window, short_window.rows - 1).Bottom() + 0.5F;
+    if (under < short_window.footer.y) {
+        const auto below = details::HitTest(short_window, 100.0F, under, false);
+        Require(below.target == details::Target::Row && below.row == -1,
+                "the space under the rows is the band, with no row");
+    }
+    Require(
+        details::HitTest(full, 100.0F, full.footer.y + 1.0F, false).target == details::Target::None,
+        "the footer is not the band");
+}
+
+// A child of this test for the end job to end, in one of four manners. Its
+// window is off the screen, kept off the taskbar and never activated.
+LRESULT CALLBACK EndChildClosesProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_DESTROY) PostQuitMessage(0);
+    return DefWindowProcW(window, message, w, l);
+}
+
+LRESULT CALLBACK EndChildIgnoresProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_CLOSE) return 0;
+    return DefWindowProcW(window, message, w, l);
+}
+
+int RunEndChild(const std::string& mode) {
+    if (mode == "idle") {
+        Sleep(120'000);
+        return 0;
+    }
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    WNDCLASSW type{};
+    type.lpfnWndProc = mode == "ignores" ? EndChildIgnoresProc : EndChildClosesProc;
+    type.hInstance = instance;
+    type.lpszClassName = L"GtgEndTaskChild";
+    if (RegisterClassW(&type) == 0) return 2;
+    const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, type.lpszClassName,
+                                        L"gtg end child", WS_POPUP | WS_VISIBLE, -32000, -32000, 16,
+                                        16, nullptr, nullptr, instance, nullptr);
+    if (window == nullptr) return 3;
+    MSG message{};
+    if (mode == "hangs") {
+        // Shown and pumped once, then never again: it stops responding.
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != FALSE)
+            DispatchMessageW(&message);
+        Sleep(120'000);
+        return 0;
+    }
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return 0;
+}
+
+struct EndChild {
+    PROCESS_INFORMATION process{};
+    std::uint64_t created{};
+
+    EndChild() = default;
+    EndChild(const EndChild&) = delete;
+    EndChild& operator=(const EndChild&) = delete;
+
+    ~EndChild() {
+        if (process.hProcess != nullptr) {
+            TerminateProcess(process.hProcess, 0);
+            WaitForSingleObject(process.hProcess, 2'000);
+            CloseHandle(process.hProcess);
+        }
+        if (process.hThread != nullptr) CloseHandle(process.hThread);
+    }
+
+    [[nodiscard]] bool Alive() const {
+        return WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT;
+    }
+
+    [[nodiscard]] bool ExitsWithin(const DWORD ms) const {
+        return WaitForSingleObject(process.hProcess, ms) == WAIT_OBJECT_0;
+    }
+};
+
+std::uint64_t CreationOf(const HANDLE process) {
+    FILETIME creation{};
+    FILETIME exit{};
+    FILETIME kernel{};
+    FILETIME user{};
+    if (GetProcessTimes(process, &creation, &exit, &kernel, &user) == FALSE) return 0;
+    return (static_cast<std::uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+}
+
+void StartEndChild(EndChild& child, const wchar_t* mode) {
+    wchar_t self[MAX_PATH]{};
+    Require(GetModuleFileNameW(nullptr, self, MAX_PATH) > 0, "this test's own path");
+    std::wstring command = std::wstring(L"\"") + self + L"\" --end-child " + mode;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    Require(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                           nullptr, nullptr, &startup, &child.process) != FALSE,
+            "the child starts");
+    child.created = CreationOf(child.process.hProcess);
+    Require(child.created != 0, "and has a creation time");
+    if (std::wstring_view(mode) == L"idle") return;
+    const std::uint64_t until = GetTickCount64() + 10'000;
+    while (gtg::endtask::MainWindowsOf(child.process.dwProcessId).empty()) {
+        Require(GetTickCount64() < until, "the child's window appears");
+        Sleep(20);
+    }
+}
+
+gtg::endtask::Report FinishEndJob(gtg::endtask::Job& job) {
+    const std::uint64_t until = GetTickCount64() + 15'000;
+    while (job.Busy()) {
+        Require(GetTickCount64() < until, "the job finishes within its bounds");
+        Sleep(10);
+    }
+    auto report = job.Take();
+    Require(report.has_value(), "a finished job has a report");
+    Require(!job.Take().has_value(), "taken once");
+    return *report;
+}
+
+void TestEndTaskJob() {
+    using gtg::endtask::Mode;
+    using gtg::endtask::Outcome;
+    // The children are this test's own executable; GTG's name is what the job
+    // protects, as it does in GTG.
+    const std::wstring gtg_name = L"GpuThermalGuard.exe";
+    const gtg::endtask::Timings quick{800, 3'000};
+    {
+        EndChild child;
+        StartEndChild(child, L"closes");
+        gtg::endtask::Job job(gtg_name);
+        Require(
+            job.Start({child.process.dwProcessId, child.created, L"child"}, Mode::Polite, quick),
+            "the job starts");
+        Require(!job.Start({child.process.dwProcessId, child.created, L"child"}, Mode::Polite),
+                "one job at a time");
+        const auto report = FinishEndJob(job);
+        Require(report.outcome == Outcome::Closed && report.asked == 1 && !report.forced,
+                "a window that closes when asked is closed, not forced");
+        Require(child.ExitsWithin(2'000), "and the child is gone");
+    }
+    {
+        EndChild child;
+        StartEndChild(child, L"ignores");
+        gtg::endtask::Job job(gtg_name);
+        Require(
+            job.Start({child.process.dwProcessId, child.created, L"child"}, Mode::Polite, quick),
+            "the job starts on an app that will not close");
+        const auto report = FinishEndJob(job);
+        Require(report.outcome == Outcome::StillOpen && !report.forced && child.Alive(),
+                "a responsive window that stays open is left open");
+        Require(job.Start({child.process.dwProcessId, child.created, L"child"}, Mode::Force, quick),
+                "Force, pressed after");
+        const auto forced = FinishEndJob(job);
+        Require(forced.outcome == Outcome::Ended && forced.forced && forced.asked == 0,
+                "ends it without asking again");
+        Require(child.ExitsWithin(2'000), "and the child is gone");
+    }
+    {
+        EndChild child;
+        StartEndChild(child, L"hangs");
+        const HWND window = gtg::endtask::MainWindowsOf(child.process.dwProcessId).front();
+        const std::uint64_t until = GetTickCount64() + 12'000;
+        while (IsHungAppWindow(window) == FALSE) {
+            Require(GetTickCount64() < until, "Windows calls the child's window not responding");
+            Sleep(100);
+        }
+        gtg::endtask::Job job(gtg_name);
+        Require(job.Start({child.process.dwProcessId, child.created, L"child"}, Mode::Polite,
+                          {300, 3'000}),
+                "the job starts on a hung app");
+        const auto report = FinishEndJob(job);
+        Require(report.outcome == Outcome::Ended && report.forced && report.asked == 1,
+                "a hung window is asked, then forced");
+        Require(child.ExitsWithin(2'000), "and the child is gone");
+    }
+    {
+        EndChild child;
+        StartEndChild(child, L"idle");
+        gtg::endtask::Job job(gtg_name);
+        Require(job.Start({child.process.dwProcessId, child.created + 1, L"child"}, Mode::Force),
+                "a job for a stale identity");
+        Require(FinishEndJob(job).outcome == Outcome::Gone && child.Alive(),
+                "a process whose creation time differs is not the one chosen, and is untouched");
+        Require(job.Start({child.process.dwProcessId, child.created, L"child"}, Mode::Polite),
+                "a job for a process with no window");
+        const auto report = FinishEndJob(job);
+        Require(report.outcome == Outcome::Ended && report.asked == 0 && report.forced,
+                "with nothing to ask, it is forced");
+        Require(child.ExitsWithin(2'000), "and the child is gone");
+    }
+    {
+        EndChild child;
+        StartEndChild(child, L"idle");
+        // Protecting the children's own name: refused as GTG would be.
+        wchar_t self[MAX_PATH]{};
+        Require(GetModuleFileNameW(nullptr, self, MAX_PATH) > 0, "this test's own path");
+        gtg::endtask::Job job{std::wstring(gtg::endtask::FileNameOf(self))};
+        Require(job.Start({child.process.dwProcessId, child.created, L"child"}, Mode::Force),
+                "a job for a process running the protected executable");
+        const auto report = FinishEndJob(job);
+        Require(report.outcome == Outcome::Refused &&
+                    report.refusal == gtg::endtask::Refusal::Gtg && child.Alive(),
+                "GTG's executable is never ended");
+        gtg::endtask::Job other(gtg_name);
+        Require(other.Start({GetCurrentProcessId(), CreationOf(GetCurrentProcess()), L"self"},
+                            Mode::Force),
+                "a job for the process running it");
+        const auto own = FinishEndJob(other);
+        Require(own.outcome == Outcome::Refused && own.refusal == gtg::endtask::Refusal::Gtg,
+                "nor the process the job runs in");
+    }
+    {
+        // GTG exiting: destroying the job cancels it at once, and nothing is
+        // forced.
+        EndChild child;
+        StartEndChild(child, L"ignores");
+        const std::uint64_t started = GetTickCount64();
+        {
+            gtg::endtask::Job job(gtg_name);
+            Require(job.Start({child.process.dwProcessId, child.created, L"child"}, Mode::Polite,
+                              {10'000, 3'000}),
+                    "a job with a long polite wait");
+            Sleep(300);
+        }
+        Require(GetTickCount64() - started < 2'000, "destroying it does not wait out the job");
+        Require(child.Alive(), "and nothing was forced");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--supervised") {
         const std::string raw(argv[2]);
@@ -7425,9 +9131,36 @@ int main(int argc, char** argv) {
             gtg::supervision::MarkCleanExit();
             return identity && rejects_other ? 0 : 13;
         }
+        if (wcscmp(mode, L"reset") == 0) {
+            // Whoever owns the power limit. Late enough for the supervisor's
+            // half-second look to see that nothing is confirmed yet.
+            const bool first = !gtg::supervision::TakeRecoveryLatch();
+            const HANDLE event = gtg::supervision::DriverResetEvent();
+            DWORD flags = 0;
+            bool told = event && GetHandleInformation(event, &flags) &&
+                        (flags & HANDLE_FLAG_INHERIT) == 0;
+            if (first) (void)gtg::supervision::ShowLastDriverEvent();
+            Sleep(700);
+            told = told && (!first || WaitForSingleObject(event, 5'000) == WAIT_OBJECT_0) &&
+                   gtg::supervision::TakeDriverReset() && !gtg::supervision::TakeDriverReset();
+            // Ends the run at once: this child sends no heartbeat, and one the
+            // watchdog replaces would only start the same again.
+            if (!told) {
+                gtg::supervision::MarkCleanExit();
+                return 15;
+            }
+            gtg::supervision::ReportSafePower(gtg::supervision::SafePower::Verified, 250);
+            Sleep(700);
+            if (first) return 0;  // without a clean exit: replaced
+            gtg::supervision::ReportSafePower(gtg::supervision::SafePower::Released, 0);
+            Sleep(700);
+            gtg::supervision::MarkCleanExit();
+            return 0;
+        }
         gtg::supervision::MarkCleanExit();
         return GetModuleHandleW(L"nvml.dll") == nullptr ? 0 : 14;
     }
+    if (argc == 3 && std::string(argv[1]) == "--end-child") return RunEndChild(argv[2]);
     if (argc == 2 && std::string(argv[1]) == "--logger-rotation-child") {
         if (!gtg::logging::Initialize(gtg::logging::Role::Tray)) return 1;
         const std::wstring line(1000, L'x');
@@ -7435,7 +9168,7 @@ int main(int argc, char** argv) {
         gtg::logging::Shutdown();
         return 0;
     }
-    const std::vector<std::pair<std::string, std::function<void()>>> tests{
+    std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"OsdCompact", TestOsdCompact},
         {"OsdTiny", TestOsdTiny},
         {"TinyFpsStability", TestTinyFpsStability},
@@ -7453,6 +9186,8 @@ int main(int argc, char** argv) {
         {"FpsRateIsIndependentAndHonest", TestFpsRateIsIndependentAndHonest},
         {"FpsRateRejectsShortStartupBurst", TestFpsRateRejectsShortStartupBurst},
         {"FpsRateReclaimsOldSwapchains", TestFpsRateReclaimsOldSwapchains},
+        {"FpsRatePrefersTheForegroundWindowOnlyWhenWindowsCompete",
+         TestFpsRatePrefersTheForegroundWindowOnlyWhenWindowsCompete},
         {"FpsRateSparseDisplayedCannotOverridePresents",
          TestFpsRateSparseDisplayedCannotOverridePresents},
         {"FpsIndependentFlipFallsBackToPresented",
@@ -7468,6 +9203,9 @@ int main(int argc, char** argv) {
         {"TopAppWorkingDirectory", TestTopAppWorkingDirectory},
         {"TopAppSamplerDetails", TestTopAppSamplerDetails},
         {"OsdDetails", TestOsdDetails},
+        {"OsdDetailsSelection", TestOsdDetailsSelection},
+        {"EndTaskRules", TestEndTaskRules},
+        {"EndTaskJob", TestEndTaskJob},
         {"TopAppLeader", TestTopAppLeader},
         {"TopAppNames", TestTopAppNames},
         {"TopAppServiceHost", TestTopAppServiceHost},
@@ -7476,6 +9214,7 @@ int main(int argc, char** argv) {
         {"TopAppCpuLedger", TestTopAppCpuLedger},
         {"TopAppMarquee", TestTopAppMarquee},
         {"TopAppPdhInstance", TestTopAppPdhInstance},
+        {"TopAppAdapterChoice", TestTopAppAdapterChoice},
         {"TopAppBoard", TestTopAppBoard},
         {"PeerPairingCode", TestPeerPairingCode},
         {"PeerProtocol", TestPeerProtocol},
@@ -7497,9 +9236,12 @@ int main(int argc, char** argv) {
         {"FpsHistoryDrawsDarkGapsWithoutInventingSamples",
          TestFpsHistoryDrawsDarkGapsWithoutInventingSamples},
         {"FpsHistoryFollowsSampledForeground", TestFpsHistoryFollowsSampledForeground},
+        {"FpsHistoryCurrentReading", TestFpsHistoryCurrentReading},
         {"FpsHistoryBoundsAndZeroSemantics", TestFpsHistoryBoundsAndZeroSemantics},
         {"DxgiPresentMatchingRejectsFailedAndTestCalls",
          TestDxgiPresentMatchingRejectsFailedAndTestCalls},
+        {"PresentStartReadsThePointerWidthItsHeaderStates",
+         TestPresentStartReadsThePointerWidthItsHeaderStates},
         {"ComposedFlipRequiresVerifiedScanout", TestComposedFlipRequiresVerifiedScanout},
         {"ComposedFlipDropsAndLossFailClosed", TestComposedFlipDropsAndLossFailClosed},
         {"ComposedFlipLongRunAndDwmThreadSwitch",
@@ -7538,13 +9280,20 @@ int main(int argc, char** argv) {
         {"CompactRowComposition", TestCompactRowComposition},
         {"NinthRecordMovesTheStore", TestNinthRecordMovesTheStore},
         {"ExpandedHeightRule", TestExpandedHeightRule},
+        {"UnsourcedRecordsAreNotPlaced", TestUnsourcedRecordsAreNotPlaced},
+        {"OsdBackgroundOpacityRule", TestOsdBackgroundOpacityRule},
         {"OsdCards", TestOsdCards},
         {"OsdHostsView", TestOsdHostsView},
+    {"HostViewAssess", TestHostViewAssess},
+    {"HostViewSessions", TestHostViewSessions},
+    {"HostViewModel", TestHostViewModel},
+    {"HostViewGeometry", TestHostViewGeometry},
         {"LaneValueTakesWhatTheAnnotationLeaves",
          TestLaneValueTakesWhatTheAnnotationLeaves},
         {"NetworkVerdictJudgesTheWorst", TestNetworkVerdictJudgesTheWorst},
         {"NetworkResultSaysWhatWasMeasured", TestNetworkResultSaysWhatWasMeasured},
         {"NetworkThroughputArithmetic", TestNetworkThroughputArithmetic},
+        {"NetworkHistoryTrailingSecond", TestNetworkHistoryTrailingSecond},
         {"CompactSwapOnOverlap", TestCompactSwapOnOverlap},
         {"CompactWidestRowFloor", TestCompactWidestRowFloor},
         {"HeaderStatusTextThreshold", TestHeaderStatusTextThreshold},
@@ -7602,6 +9351,10 @@ int main(int argc, char** argv) {
          TestPresentationFreshnessUsesLatestValidGpuSample},
         {"PresentationFreshnessRecoversWithNewGpuSample",
          TestPresentationFreshnessRecoversWithNewGpuSample},
+        {"PresentationReadingTakesCpuFromItsOwnSample",
+         TestPresentationReadingTakesCpuFromItsOwnSample},
+        {"WindowsGpuRules", TestWindowsGpuRules},
+        {"WindowsGpuSamplerStartsAndStops", TestWindowsGpuSamplerStartsAndStops},
         {"PresentationGapsIdentifyMissingIntervals",
          TestPresentationGapsIdentifyMissingIntervals},
         {"StandaloneLocalizationSelection", TestStandaloneLocalizationSelection},
@@ -7612,12 +9365,38 @@ int main(int argc, char** argv) {
         {"SettingsTextBaseline", TestSettingsTextBaseline},
         {"FeatureNoticeSerial", TestFeatureNoticeSerial},
     };
+    for (auto& test : DrveventTests())
+        tests.push_back(std::move(test));
+#ifdef GTG_FEATURE_CKP
+    for (auto& test : CkpTests())
+        tests.push_back(std::move(test));
+#endif
+
+    // "--only A,B" runs the tests whose names contain one of the words, and
+    // "--skip A,B" the others: together they are the whole list, in two runs
+    // that do not depend on each other.
+    if (argc == 3) {
+        const std::string option(argv[1]);
+        const std::string words(argv[2]);
+        if ((option != "--only" && option != "--skip") || words.empty()) return EXIT_FAILURE;
+        const auto named = [&words](const auto& test) {
+            for (std::size_t at = 0; at <= words.size();) {
+                const std::size_t end = std::min(words.find(',', at), words.size());
+                const std::string word = words.substr(at, end - at);
+                if (!word.empty() && test.first.find(word) != std::string::npos) return true;
+                at = end + 1;
+            }
+            return false;
+        };
+        std::erase_if(tests, [&](const auto& test) { return named(test) != (option == "--only"); });
+        if (tests.empty()) return EXIT_FAILURE;
+    }
 
     int failures = 0;
     for (const auto& [name, test] : tests) {
         try {
             test();
-            std::cout << "[PASS] " << name << '\n';
+            std::cout << "[PASS] " << name << '\n' << std::flush;  // says where a hang began
         } catch (const std::exception& error) {
             ++failures;
             std::cerr << "[FAIL] " << name << ": " << error.what() << '\n';

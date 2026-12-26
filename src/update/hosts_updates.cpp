@@ -42,6 +42,28 @@ std::wstring Short(const Digest& digest) {
     return std::wstring(hex.begin(), hex.end());
 }
 
+const wchar_t* PhaseName(const hosts::Phase phase) noexcept {
+    switch (phase) {
+        case hosts::Phase::Off:
+            return L"off";
+        case hosts::Phase::Idle:
+            return L"idle";
+        case hosts::Phase::Checking:
+            return L"checking";
+        case hosts::Phase::Staging:
+            return L"staging";
+        case hosts::Phase::Waiting:
+            return L"waiting";
+        case hosts::Phase::HandingOff:
+            return L"handing off";
+        case hosts::Phase::Exiting:
+            return L"exiting";
+        case hosts::Phase::Settling:
+            return L"settling";
+    }
+    return L"?";
+}
+
 }  // namespace
 
 HostsUpdates::HostsUpdates(std::function<std::uint64_t()> random) : random_(std::move(random)) {
@@ -161,6 +183,7 @@ void HostsUpdates::StopAt(const std::uint64_t host, const std::wstring_view why)
 void HostsUpdates::Advance(const std::uint64_t now_ms) {
     rollout_.current.reset();
     rollout_.away_since_ms = 0;
+    rollout_.phase_since_ms.reset();
     while (!rollout_.pending.empty()) {
         const std::uint64_t next = rollout_.pending.front();
         rollout_.pending.erase(rollout_.pending.begin());
@@ -217,6 +240,8 @@ void HostsUpdates::Tick(const std::uint64_t now_ms, std::vector<HostView> hosts,
     }
     if (host == nullptr || !host->online) {
         if (rollout_.away_since_ms == 0) rollout_.away_since_ms = now_ms;
+        // A restart is progress: the phase is timed afresh when it is back.
+        rollout_.phase_since_ms.reset();
         if (now_ms - rollout_.away_since_ms >= kRolloutAwayMs) {
             rollout_.stopped_away = true;
             StopAt(current, std::format(L"away for {} minutes", kRolloutAwayMs / 60'000));
@@ -224,7 +249,11 @@ void HostsUpdates::Tick(const std::uint64_t now_ms, std::vector<HostView> hosts,
         return;
     }
     rollout_.away_since_ms = 0;
-    if (asked->ask != Ask::Answered || asked->answer == hosts::Answer::Accepted) return;
+    if (asked->ask != Ask::Answered) return;
+    if (asked->answer == hosts::Answer::Accepted) {
+        WatchProgress(current, *host, now_ms);
+        return;
+    }
     if (!Arrived(asked->answer)) {
         rollout_.stopped_answer = asked->answer;
         StopAt(current, AnswerName(asked->answer));
@@ -238,6 +267,21 @@ void HostsUpdates::Tick(const std::uint64_t now_ms, std::vector<HostView> hosts,
     }
     rollout_.done.push_back(current);
     Advance(now_ms);
+}
+
+void HostsUpdates::WatchProgress(const std::uint64_t host, const HostView& view,
+                                 const std::uint64_t now_ms) {
+    const hosts::Phase phase = view.status ? view.status->phase : hosts::Phase::Idle;
+    if (!rollout_.phase_since_ms || phase != rollout_.phase) {
+        rollout_.phase = phase;
+        rollout_.phase_since_ms = now_ms;
+        return;
+    }
+    const std::uint64_t limit = RolloutStallMs(phase);
+    if (now_ms - *rollout_.phase_since_ms < limit) return;
+    rollout_.stopped_stalled = true;
+    rollout_.stalled_phase = phase;
+    StopAt(host, std::format(L"{} for {} minutes", PhaseName(phase), limit / 60'000));
 }
 
 std::vector<std::pair<std::uint64_t, hosts::TriggerBody>> HostsUpdates::TakeOutbox() {

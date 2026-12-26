@@ -47,6 +47,10 @@ struct Representative {
     // The directory's last folder, or empty where the directory says nothing
     // about the app (FolderOf).
     std::wstring folder;
+    // Its creation time (FILETIME as one number), so the process can be told
+    // from a later one given the same id: what Details ends is checked
+    // against it. Zero when unknown.
+    std::uint64_t created{};
 
     [[nodiscard]] bool operator==(const Representative&) const = default;
 };
@@ -89,15 +93,17 @@ struct Details {
     // Processes the sweep read.
     std::uint32_t processes{};
     // Columns this machine can measure at all, as Bit() flags: GPU and VRAM
-    // need the counters and exactly one NVIDIA adapter, as the alert names do;
-    // the network needs its trace, which needs Administrator.
+    // need the counters and a watched adapter, as the alert names do (the one
+    // NVIDIA adapter, or with none at all the one Windows' own readings come
+    // from; ChooseAdapterSource), and VRAM its total; the network needs its
+    // trace, which needs Administrator.
     std::uint32_t available{};
     // Columns this sweep measured. A rate needs two sweeps, so the first one
     // after opening has CPU, GPU and the network available but not measured.
     std::uint32_t measured{};
-    // What 100 % of each column is: 100 for the percentages, the adapter's
-    // dedicated memory and the machine's physical memory in bytes, and for the
-    // network every app's traffic added up. Zero when unknown.
+    // What 100 % of each column is: 100 for the percentages, the VRAM record's
+    // total and the machine's physical memory in bytes, and for the network
+    // every app's traffic added up. Zero when unknown.
     std::array<double, kColumnCount> totals{};
     // Network events the trace dropped since the last sweep: the column
     // undercounts by that much.

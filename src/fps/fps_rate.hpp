@@ -103,6 +103,7 @@ public:
         has_target_ = identity.pid != 0 && identity.creation_time != 0;
         measure_ = Measure::Displayed;
         last_displayed_us_ = 0;
+        preferred_window_ = 0;
         ResetSparseDisplayed();
         ResetWindow(now_us);
     }
@@ -112,9 +113,15 @@ public:
         has_target_ = false;
         measure_ = Measure::Displayed;
         last_displayed_us_ = 0;
+        preferred_window_ = 0;
         ResetSparseDisplayed();
         ResetWindow(0);
     }
+
+    // The target's window the person is looking at, or 0 for none. It settles
+    // one question only: which of the target's windows to read when two of them
+    // present at comparable rates (see Read). A new target clears it.
+    void PreferWindow(std::uint64_t window) noexcept { preferred_window_ = window; }
 
     void MarkLost(std::uint64_t now_us) noexcept { ResetWindow(now_us); }
 
@@ -272,6 +279,25 @@ public:
         // timestamp for rate math and hold it only through a bounded gap.
         const std::uint64_t cutoff = latest_event_us > kWindowUs
             ? latest_event_us - kWindowUs : 0;
+        struct Span {
+            std::size_t count{};
+            std::uint64_t first{};
+            std::uint64_t last{};
+            bool truncated{};
+        };
+
+        const auto span_of = [&](const Surface& entry) noexcept {
+            Span span;
+            for (std::size_t i = 0; i < entry.count; ++i) {
+                const auto time = entry.times[i];
+                if (time < cutoff || time > latest_event_us) continue;
+                if (span.count == 0 || time < span.first) span.first = time;
+                if (time > span.last) span.last = time;
+                ++span.count;
+            }
+            span.truncated = entry.wrapped && entry.times[entry.next] > cutoff;
+            return span;
+        };
         std::size_t best_count = 0;
         std::size_t second_count = 0;
         std::uint64_t first_us = 0;
@@ -279,31 +305,41 @@ public:
         bool best_truncated = false;
         for (const auto& entry : surfaces_) {
             if (entry.key == 0) continue;
-            std::size_t count = 0;
-            std::uint64_t first = 0;
-            std::uint64_t last = 0;
-            for (std::size_t i = 0; i < entry.count; ++i) {
-                const auto time = entry.times[i];
-                if (time < cutoff || time > latest_event_us) continue;
-                if (count == 0 || time < first) first = time;
-                if (time > last) last = time;
-                ++count;
-            }
-            if (count > best_count) {
+            const Span span = span_of(entry);
+            if (span.count > best_count) {
                 second_count = best_count;
-                best_count = count;
-                first_us = first;
-                last_us = last;
-                best_truncated = entry.wrapped &&
-                    entry.times[entry.next] > cutoff;
+                best_count = span.count;
+                first_us = span.first;
+                last_us = span.last;
+                best_truncated = span.truncated;
                 result.surface = entry.key;
-            } else if (count > second_count) {
-                second_count = count;
+            } else if (span.count > second_count) {
+                second_count = span.count;
+            }
+        }
+        // Two of the target's windows presenting at comparable rates: neither
+        // can be called the program's by its count. The one the person is
+        // looking at can, when it is one of them -- measured, a freeglut
+        // program redrew its GLUI control panel, a child window, as often as
+        // its 3D view, and showed no number at all. Presented only: those keys
+        // are windows, while a displayed key is a composition surface.
+        bool contested = second_count != 0 && best_count < second_count * 2;
+        if (contested && measure_ == Measure::Presented) {
+            if (const Surface* preferred = PreferredSurface()) {
+                const Span span = span_of(*preferred);
+                if (span.count * 2 > best_count && !span.truncated) {
+                    contested = false;
+                    best_count = span.count;
+                    first_us = span.first;
+                    last_us = span.last;
+                    best_truncated = false;
+                    result.surface = preferred->key;
+                }
             }
         }
         // A full fixed ring can truncate the one-second interval. Do not show
         // a confident number until a subsequent clean target/window begins.
-        if (best_truncated || (second_count != 0 && best_count < second_count * 2)) {
+        if (best_truncated || contested) {
             result.surface = 0;
             return result;
         }
@@ -389,9 +425,21 @@ private:
         window_started_us_ = now_us;
     }
 
+    // A window handle has 32 significant bits, and a 32-bit program's can reach
+    // the kernel's event sign-extended, so only the low 32 bits are compared.
+    [[nodiscard]] const Surface* PreferredSurface() const noexcept {
+        const auto wanted = static_cast<std::uint32_t>(preferred_window_);
+        if (wanted == 0) return nullptr;
+        for (const auto& entry : surfaces_) {
+            if (entry.key != 0 && static_cast<std::uint32_t>(entry.key) == wanted) return &entry;
+        }
+        return nullptr;
+    }
+
     Identity target_{};
     std::array<Surface, kSurfaceCapacity> surfaces_{};
     std::uint64_t window_started_us_{};
+    std::uint64_t preferred_window_{};
     bool has_target_{};
     bool too_many_surfaces_{};
     std::uint64_t capacity_lost_at_us_{};

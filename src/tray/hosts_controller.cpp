@@ -159,6 +159,14 @@ void HostsController::LogTick(const std::uint64_t now_ms) {
     (void)log_.Submit(MakeFrame(now_ms));
 }
 
+std::uint32_t HostsController::LocalClockMs() noexcept {
+    SYSTEMTIME now{};
+    ::GetLocalTime(&now);
+    return ((static_cast<std::uint32_t>(now.wHour) * 60U + now.wMinute) * 60U + now.wSecond) *
+               1'000U +
+           now.wMilliseconds;
+}
+
 // The table the dashboard draws from, as it stands on this tick. Only the
 // fields a frame has go in: no endpoint, port or clock skew leaves the row.
 hostlog::Frame HostsController::MakeFrame(const std::uint64_t now_ms) const {

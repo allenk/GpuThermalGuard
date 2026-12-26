@@ -6,7 +6,16 @@
 #include <shellapi.h>
 #include <gdiplus.h>
 
+#include <cstdint>
+#include <cwchar>
+#include <format>
+#include <string>
+#include <utility>
+
+#include "gtg_version.h"
+#include "drvevent/monitor.hpp"
 #include "service/service_main.hpp"
+#include "settings/settings.hpp"
 #include "tray/main_dialog.hpp"
 #include "logging/logger.hpp"
 #include "supervision/supervisor.hpp"
@@ -31,6 +40,61 @@ struct GdiplusLifetime {
     }
     ULONG_PTR token{};
 };
+}
+
+// The supervisor with its ear on the driver. It keeps what it learns where the
+// protection worker of the next start reads it.
+static int RunSupervised(const wchar_t* executable, const int show_command) {
+    gtg::drvevent::MonitorOptions listen;
+    listen.api = gtg::drvevent::SystemWevtApi();
+    listen.load_mark = [] {
+        return gtg::settings::LoadDriverEventMark();
+    };
+    listen.save_mark = [](const std::uint64_t record) {
+        if (!gtg::settings::SaveDriverEventMark(record)) {
+            gtg::logging::Warning(L"DRIVER EVENTS could not store the last record read");
+        }
+    };
+    listen.save_reset = [] {
+        std::wstring error;
+        if (!gtg::settings::SaveDriverResetLatch(true, error)) gtg::logging::Error(error);
+    };
+    listen.load_reset = [] {
+        return gtg::settings::LoadDriverResetLatch();
+    };
+    listen.load_reviewed = [] {
+        return gtg::settings::LoadDriverEventReviewed();
+    };
+    listen.save_reviewed = [](const std::uint64_t record) {
+        if (!gtg::settings::SaveDriverEventReviewed(record)) {
+            gtg::logging::Warning(L"DRIVER EVENTS could not store the last record looked into");
+        }
+    };
+    listen.load_program = [] {
+        const std::wstring text = gtg::settings::LoadDriverEventProgram();
+        const std::size_t bar = text.find(L'|');
+        gtg::drvevent::EventProgram program;
+        if (bar != std::wstring::npos) {
+            program = {std::wcstoull(text.c_str(), nullptr, 10), text.substr(bar + 1)};
+        }
+        return program;
+    };
+    listen.save_program = [](const gtg::drvevent::EventProgram& program) {
+        if (!gtg::settings::SaveDriverEventProgram(
+                std::format(L"{}|{}", program.record, program.name))) {
+            gtg::logging::Warning(L"DRIVER EVENTS could not store the program in front");
+        }
+    };
+    listen.alert.program_in_front = &gtg::drvevent::ProgramInFront;
+    listen.alert.product = L"GPU Thermal Guard " GTG_VERSION_DISPLAY;
+    listen.alert.language = [] {
+        return gtg::settings::LoadUiLanguagePreference();
+    };
+
+    gtg::drvevent::Monitor monitor(std::move(listen));
+    gtg::supervision::SupervisorOptions options;
+    options.driver_events = &monitor;
+    return gtg::supervision::RunSupervisor(executable, show_command, options);
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
@@ -63,7 +127,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
         wchar_t executable[32768]{};
         const DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
         if (!length || length >= 32768) return ERROR_INSUFFICIENT_BUFFER;
-        return gtg::supervision::RunSupervisor(executable, show_command);
+        return RunSupervised(executable, show_command);
     }
 
     (void)gtg::logging::Initialize(service_mode ? gtg::logging::Role::Service

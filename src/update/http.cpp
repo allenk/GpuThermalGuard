@@ -185,7 +185,12 @@ std::optional<HttpUrl> ParseHttpUrl(const std::wstring_view url) {
 }
 
 bool Allowed(const HttpUrl& url, const FetchPolicy& policy) {
-    if (!url.secure) return policy.loopback_http && url.host == L"127.0.0.1";
+    if (!url.secure) {
+        if (!policy.http_host.empty()) {
+            return url.host == policy.http_host && url.port == policy.http_port;
+        }
+        return policy.loopback_http && url.host == L"127.0.0.1";
+    }
     if (url.port != 443) return false;
     return std::any_of(policy.hosts.begin(), policy.hosts.end(), [&](const std::wstring& host) {
         if (host.empty()) return false;
@@ -214,10 +219,15 @@ FetchResult FetchBounded(const std::wstring_view url, const std::uint64_t max_by
     const WinHttp& http = LoadWinHttp();
     if (!http.Ready()) return Fail(FetchResult::Status::Failed, ERROR_MOD_NOT_FOUND);
     const std::wstring agent_text(agent);
-    HINTERNET raw = http.open(agent_text.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    // A GTG on the local network is reached directly: a proxy would be a
+    // third party between two machines on one network.
+    const bool direct = !policy.http_host.empty();
+    HINTERNET raw =
+        http.open(agent_text.c_str(),
+                  direct ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     // Before Windows 8.1 the automatic proxy is not available.
-    if (raw == nullptr) {
+    if (raw == nullptr && !direct) {
         raw = http.open(agent_text.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
@@ -276,6 +286,9 @@ FetchResult FetchBounded(const std::wstring_view url, const std::uint64_t max_by
         const auto status = QueryNumber(http, request.Get(), WINHTTP_QUERY_STATUS_CODE);
         if (!status) return Fail(FetchResult::Status::Failed, GetLastError());
         if (IsRedirect(*status)) {
+            // A GTG at an address serves its files itself; it never sends a
+            // reader elsewhere.
+            if (direct) return Fail(FetchResult::Status::Refused);
             const auto location = QueryText(http, request.Get(), WINHTTP_QUERY_LOCATION);
             const auto next = location ? RedirectTarget(*target, *location) : std::nullopt;
             if (!next) return Fail(FetchResult::Status::Refused);

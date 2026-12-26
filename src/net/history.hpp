@@ -29,25 +29,56 @@ public:
     // instant as the records drawn beside it rather than visibly later.
     static constexpr std::size_t kMaxSamples = 18'001;
 
-    // Takes counters rather than rates, because a rate needs the previous
-    // reading and this is the only place that has it. A refused difference is
+    // The span every rate is taken over: sampled each tick, measured over the
+    // trailing second.
+    //
+    // A single 200 ms difference is true and still the wrong answer. The owner
+    // saw the cell print 113.8 MB/s -- a saturated gigabit link, for those
+    // 200 ms -- beside a downloader reporting 286.6 Mbps, about 34 MiB/s. The
+    // counters were not the cause: on this machine's I225-V they move every
+    // 2.5 to 50 ms. The traffic is. A download arrives in bursts, and over
+    // 200 ms the same traffic reads anywhere from zero to the whole link.
+    //
+    // One second is what Task Manager shows, and Task Manager is what a reader
+    // checks the number against. On the 15.6 ms clock the tick runs on, a
+    // second also cuts the timing error of each reading to a fifth.
+    static constexpr std::uint64_t kRateWindowMs = 1'000;
+
+    // Takes counters rather than rates, because a rate needs earlier readings
+    // and this is the only place that has them. A refused difference is
     // stored as an absent sample rather than dropped: the reader should see
     // that the link stopped reporting, not a curve that quietly joins across
     // the hole.
     void Record(const std::uint64_t monotonic_ms, const Counters& counters) {
         if (!samples_.empty() && monotonic_ms < samples_.back().monotonic_ms) return;
 
+        // A reading that does not continue the last one -- another adapter,
+        // counters that went backwards because it reset, or a clock that did
+        // -- starts the window again. A base from before it would pass the
+        // checks in RateBetween whenever the new counters happen to be larger,
+        // and the difference would be a number no link ever carried.
+        if (!window_.empty() && !Continues(window_.back(), counters)) window_.clear();
+
+        // The base is the newest reading at least a window old. One older than
+        // any usable gap goes too, so a stalled tick costs one hole in the
+        // curve rather than a second of them.
+        while (window_.size() > 1 &&
+               (counters.monotonic_ms - window_[1].monotonic_ms >= kRateWindowMs ||
+                counters.monotonic_ms - window_.front().monotonic_ms > kMaximumGapMs)) {
+            window_.pop_front();
+        }
+
         HistorySample sample{};
         sample.monotonic_ms = monotonic_ms;
-        if (previous_) {
-            if (const auto rate = RateBetween(*previous_, counters)) {
+        if (!window_.empty()) {
+            if (const auto rate = RateBetween(window_.front(), counters)) {
                 sample.received_bytes_per_second =
                     static_cast<float>(rate->received_bytes_per_second);
                 sample.sent_bytes_per_second =
                     static_cast<float>(rate->sent_bytes_per_second);
             }
         }
-        previous_ = counters;
+        window_.push_back(counters);
 
         if (!samples_.empty() && monotonic_ms == samples_.back().monotonic_ms) {
             samples_.back() = sample;
@@ -63,12 +94,12 @@ public:
 
     // The adapter went away. The next counter reading belongs to a different
     // interface, so the difference across the gap would be a number no link
-    // ever carried; forgetting the previous reading is what prevents it.
-    void Interrupt() noexcept { previous_.reset(); }
+    // ever carried; forgetting the earlier readings is what prevents it.
+    void Interrupt() noexcept { window_.clear(); }
 
     void Clear() noexcept {
         samples_.clear();
-        previous_.reset();
+        window_.clear();
     }
 
     [[nodiscard]] const std::deque<HistorySample>& Samples() const noexcept {
@@ -98,8 +129,18 @@ public:
     }
 
 private:
+    [[nodiscard]] static constexpr bool Continues(const Counters& before,
+                                                  const Counters& after) noexcept {
+        return after.interface_index == before.interface_index &&
+               after.monotonic_ms >= before.monotonic_ms &&
+               after.received_bytes >= before.received_bytes &&
+               after.sent_bytes >= before.sent_bytes;
+    }
+
     std::deque<HistorySample> samples_;
-    std::optional<Counters> previous_;
+    // The readings of the last window, oldest first; the front is the base.
+    // About six entries at the 200 ms tick.
+    std::deque<Counters> window_;
 };
 
 }  // namespace gtg::net

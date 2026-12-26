@@ -14,6 +14,12 @@
 #include "topapp/board.hpp"
 #include "topapp/details.hpp"
 #include "tray/osd_compact.hpp"
+#ifdef GTG_FEATURE_CKP
+#include <algorithm>
+
+#include "ckp/status.hpp"
+#include "topapp/jobs.hpp"
+#endif
 
 // Details: the top apps of one column, drawn in the expanded OSD's own window
 // under its header. Everything here is in dip and free of GDI+, so the
@@ -140,9 +146,11 @@ struct Geometry {
     return {g.action.Right() - kBusyWidthDip, kTopDip, kBusyWidthDip, compact::kCellHeightDip};
 }
 
-// What a column's action does. The same two actions the compact cells have
-// on a double-click; the other columns have none, and show no control.
-enum class Action { None, Reclaim, Latency };
+// What the title's control does. A column's own action is one of the two the
+// compact cells have on a double-click, and the other columns have none. With
+// a row selected the control ends that row's process instead: End, or Force
+// once the app has answered the polite request and stayed open.
+enum class Action { None, Reclaim, Latency, End, Force };
 
 [[nodiscard]] constexpr Action ActionOf(const Column column) noexcept {
     switch (column) {
@@ -155,13 +163,27 @@ enum class Action { None, Reclaim, Latency };
     }
 }
 
-// Name: the app's name heading the App column. Sort: a figure's heading.
-enum class Target { None, Back, Action, Sort, Name };
+// The title's control: the selection's when there is one, else the column's.
+[[nodiscard]] constexpr Action ControlOf(const Column column, const bool selected,
+                                         const bool force_offered) noexcept {
+    if (selected) return force_offered ? Action::Force : Action::End;
+    return ActionOf(column);
+}
+
+[[nodiscard]] constexpr bool Ends(const Action action) noexcept {
+    return action == Action::End || action == Action::Force;
+}
+
+// Name: the app's name heading the App column. Sort: a figure's heading. Row:
+// anywhere in the rows' band, a listed row or the space under them.
+enum class Target { None, Back, Action, Sort, Name, Row };
 
 struct Hit {
     Target target{Target::None};
     // For Sort: the column.
     Column column{Column::Gpu};
+    // For Row: the place under the pointer, or -1 below the rows that fit.
+    int row{-1};
 
     [[nodiscard]] constexpr bool operator==(const Hit&) const noexcept = default;
 };
@@ -181,6 +203,15 @@ struct Hit {
     for (std::size_t c = 0; c < kColumnCount; ++c) {
         if (g.columns[c].Contains(x, y)) return {Target::Sort, static_cast<Column>(c)};
     }
+    if (x >= g.name.x && x < g.columns[kColumnCount - 1].Right() && y >= g.rows_top &&
+        y < g.footer.y) {
+        int row = -1;
+        if (g.rows > 0 && g.row_height > 0.0F) {
+            const int index = static_cast<int>((y - g.rows_top) / g.row_height);
+            if (index < g.rows) row = index;
+        }
+        return {Target::Row, Column::Gpu, row};
+    }
     return {};
 }
 
@@ -191,6 +222,60 @@ struct Hit {
     if (x < g.name.x || x >= g.columns[kColumnCount - 1].Right() || y < g.rows_top) return -1;
     const int index = static_cast<int>((y - g.rows_top) / g.row_height);
     return index < g.rows ? index : -1;
+}
+
+// The process the reader selected: the one a row named for the sorted column
+// when it was clicked, with what the footer shows of it. Followed by its
+// identity, never by its place: the table is replaced every second and its
+// rows re-sort, so a place would end whatever moved into it.
+struct Selection {
+    std::uint32_t pid{};
+    std::uint64_t created{};
+    std::wstring name;
+    std::wstring directory;
+
+    [[nodiscard]] bool operator==(const Selection&) const = default;
+
+    [[nodiscard]] bool Is(const topapp::Representative& who) const noexcept {
+        return who.pid == pid && who.created == created;
+    }
+};
+
+// What a click on `row` selects: its process for the sorted column, when it
+// has one that can be checked -- an id and a creation time. Nothing else is
+// ever offered to be ended.
+[[nodiscard]] inline std::optional<Selection> SelectionOf(const topapp::DetailsRow& row,
+                                                          const Column sort) {
+    const topapp::Representative& who = row.representatives[static_cast<std::size_t>(sort)];
+    if (who.pid == 0 || who.created == 0) return std::nullopt;
+    return Selection{who.pid, who.created, row.name, who.directory};
+}
+
+// Whether `row` names the selected process in any of its columns.
+[[nodiscard]] inline bool Names(const topapp::DetailsRow& row, const Selection& selection) {
+    for (const topapp::Representative& who : row.representatives) {
+        if (selection.Is(who)) return true;
+    }
+    return false;
+}
+
+// The place among the listed rows of the one naming the selection, or -1:
+// the row drawn as selected. None is the selection gone from the list, which
+// drops it.
+[[nodiscard]] inline int PlaceOf(const topapp::Details& table,
+                                 const std::vector<std::size_t>& listed,
+                                 const Selection& selection) {
+    for (std::size_t place = 0; place < listed.size(); ++place) {
+        if (listed[place] < table.rows.size() && Names(table.rows[listed[place]], selection))
+            return static_cast<int>(place);
+    }
+    return -1;
+}
+
+// The footer's start for the selection, as for a hovered row.
+[[nodiscard]] inline std::wstring SelectionLead(const Selection& selection) {
+    return selection.directory.empty() ? std::format(L"PID {}", selection.pid)
+                                       : std::format(L"PID {} · ", selection.pid);
 }
 
 // What the App column says of each app, switched by its heading: the name;
@@ -287,7 +372,7 @@ struct RowName {
 
 // The column Details opens on: the one asked for, except GPU -- what every
 // entry without a column of its own asks for -- on a machine with no GPU
-// column (no single NVIDIA adapter: `available`, the sampler's last word,
+// column (no adapter the sampler can watch: `available`, its last word,
 // without the GPU bit). There the app the reader is after is the one using
 // the processor, and GPU would open on a line saying there are no counters.
 // VRAM, asked for by name, is kept. Unknown before the first table.
@@ -382,5 +467,174 @@ struct RowName {
     const double share = value / total;
     return static_cast<float>(std::sqrt(share > 1.0 ? 1.0 : share));
 }
+
+#ifdef GTG_FEATURE_CKP
+// --- The CKP block ----------------------------------------------------------
+//
+// Below the rows, in what ten rows at their full height leave: the live jobs
+// cmdkeeper supervises on this machine, one line each, read only. A window too
+// short for the heading and one line has no block, and Details is drawn
+// exactly as it is without it.
+
+inline constexpr float kWorkGapDip = 4.0F;
+inline constexpr float kWorkHeadingDip = 17.0F;
+inline constexpr float kWorkLineDip = 18.0F;
+inline constexpr float kWorkEmDip = 11.0F;
+
+struct WorkBlock {
+    Box heading;
+    float lines_top{};
+    float line_height{};
+    // How many lines fit; at least one.
+    int lines{};
+};
+
+// The block under the rows of `g`, or nothing.
+[[nodiscard]] constexpr std::optional<WorkBlock> MakeWorkBlock(const Geometry& g) noexcept {
+    if (g.rows <= 0) return std::nullopt;
+    const float top = g.rows_top + g.row_height * static_cast<float>(g.rows) + kWorkGapDip;
+    const float bottom = g.footer.y - 2.0F;
+    if (bottom - top < kWorkHeadingDip + kWorkLineDip) return std::nullopt;
+    WorkBlock block;
+    block.heading = {g.name.x, top, g.columns[kColumnCount - 1].Right() - g.name.x,
+                     kWorkHeadingDip};
+    block.lines_top = top + kWorkHeadingDip;
+    block.line_height = kWorkLineDip;
+    block.lines = static_cast<int>((bottom - block.lines_top) / kWorkLineDip);
+    return block;
+}
+
+[[nodiscard]] constexpr Box WorkLineAt(const WorkBlock& block, const int index) noexcept {
+    return {block.heading.x, block.lines_top + block.line_height * static_cast<float>(index),
+            block.heading.width, block.line_height};
+}
+
+// The place of the line at (x, y) dip, from 0, or -1. The caller knows how
+// many are listed.
+[[nodiscard]] constexpr int WorkLineIndexAt(const WorkBlock& block, const float x,
+                                            const float y) noexcept {
+    if (x < block.heading.x || x >= block.heading.Right() || y < block.lines_top) return -1;
+    const int index = static_cast<int>((y - block.lines_top) / block.line_height);
+    return index < block.lines ? index : -1;
+}
+
+// One live job as its line shows it.
+struct WorkLine {
+    std::wstring id;
+    std::wstring title;
+    ckp::JobState state{ckp::JobState::Running};
+    std::optional<std::uint32_t> pid;
+    std::optional<std::int64_t> started_unix_ms;
+    // What its processes hold, in the table's columns: empty where the sweep
+    // did not measure, or everywhere when its processes cannot be told.
+    std::array<std::optional<double>, kColumnCount> values;
+    // The sampler has summed it at all.
+    bool summed{};
+    // The records in alert whose dominant consumer it is, as topapp::Bit
+    // flags: the line is drawn raised.
+    std::uint32_t raised{};
+
+    [[nodiscard]] bool operator==(const WorkLine&) const = default;
+};
+
+struct WorkView {
+    // cmdkeeper answered lately. Absent, refused or answering nonsense: no
+    // block at all.
+    bool present{};
+    std::vector<WorkLine> lines;
+
+    [[nodiscard]] bool operator==(const WorkView&) const = default;
+};
+
+// The block's view: the live jobs the watcher read, each with the sums the
+// sampler published for it (by job id), and raised for every record in
+// `alerts` (topapp::Bit flags) whose job leader names it.
+[[nodiscard]] inline WorkView MakeWorkView(
+    const bool present, const std::vector<ckp::Job>& jobs,
+    const std::vector<topapp::JobFigures>& figures,
+    const std::array<std::optional<std::wstring>, topapp::kRecordCount>& named,
+    const std::uint32_t alerts) {
+    WorkView view;
+    view.present = present;
+    if (!present) return view;
+    for (const ckp::Job& job : jobs) {
+        if (!ckp::Live(job.state)) continue;
+        WorkLine line;
+        line.id = job.id;
+        line.title = job.title;
+        line.state = job.state;
+        line.pid = job.pid;
+        line.started_unix_ms = job.started_ms;
+        for (const topapp::JobFigures& sum : figures) {
+            if (sum.key != job.id) continue;
+            line.values = sum.values;
+            line.summed = true;
+            break;
+        }
+        for (std::size_t r = 0; r < topapp::kRecordCount; ++r) {
+            const auto record = static_cast<topapp::Record>(r);
+            if ((alerts & topapp::Bit(record)) == 0 || !named[r] || *named[r] != job.id) continue;
+            line.raised |= topapp::Bit(record);
+        }
+        view.lines.push_back(std::move(line));
+    }
+    return view;
+}
+
+// The lines in the order the block lists them, as indices: by `sort`'s
+// figure, largest first, as the table is; lines without one after those with
+// one; then by title.
+[[nodiscard]] inline std::vector<std::size_t> WorkOrder(const WorkView& view, const Column sort) {
+    std::vector<std::size_t> order(view.lines.size());
+    for (std::size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    const auto c = static_cast<std::size_t>(sort);
+    std::stable_sort(order.begin(), order.end(), [&](const std::size_t a, const std::size_t b) {
+        const auto& left = view.lines[a].values[c];
+        const auto& right = view.lines[b].values[c];
+        if (left.has_value() != right.has_value()) return left.has_value();
+        if (left && right && *left != *right) return *left > *right;
+        return view.lines[a].title < view.lines[b].title;
+    });
+    return order;
+}
+
+// How long a job has run: "42s", "17m", "3h12m", "4d05h".
+[[nodiscard]] inline std::wstring FormatUptime(const std::int64_t ms) {
+    const std::int64_t seconds = ms < 0 ? 0 : ms / 1'000;
+    if (seconds < 60) return std::format(L"{}s", seconds);
+    const std::int64_t minutes = seconds / 60;
+    if (minutes < 60) return std::format(L"{}m", minutes);
+    const std::int64_t hours = minutes / 60;
+    if (hours < 24) return std::format(L"{}h{:02}m", hours, minutes % 60);
+    return std::format(L"{}d{:02}h", hours / 24, hours % 24);
+}
+
+// cmdkeeper's own word for a state.
+[[nodiscard]] constexpr std::wstring_view StateWord(const ckp::JobState state) noexcept {
+    switch (state) {
+        case ckp::JobState::Starting:
+            return L"starting";
+        case ckp::JobState::Running:
+            return L"running";
+        case ckp::JobState::Ready:
+            return L"ready";
+        case ckp::JobState::Stopping:
+            return L"stopping";
+        case ckp::JobState::Detected:
+            return L"detected";
+        case ckp::JobState::NotLive:
+            break;
+    }
+    return L"-";
+}
+
+// The footer while a line is hovered.
+[[nodiscard]] inline std::wstring WorkHover(const WorkLine& line) {
+    std::wstring text = std::format(L"ckp {} · {}", line.id, StateWord(line.state));
+    if (line.pid) text += std::format(L" · pid {}", *line.pid);
+    return text;
+}
+#endif
 
 }  // namespace gtg::tray::details

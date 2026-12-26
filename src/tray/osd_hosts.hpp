@@ -12,6 +12,7 @@
 #include "peer/protocol.hpp"
 #include "tray/hosts_bridge.hpp"
 #include "tray/osd_compact.hpp"
+#include "tray/osd_host_view.hpp"
 
 // The Hosts record as the dashboard draws it: at most four hosts, chosen and
 // ordered by the peer module's rule, each with what is needed to draw its
@@ -20,6 +21,7 @@
 namespace gtg::tray::osd_hosts {
 
 struct Host {
+    std::uint64_t peer{};
     std::wstring name;
     peer::Presence presence{peer::Presence::NotHeard};
     // Whole seconds since its last state, for "lost 0:42".
@@ -40,6 +42,10 @@ struct Host {
 struct View {
     std::vector<Host> shown;   // at most four, in the reader's order
     std::size_t paired{};
+    // Every paired host as the Host View reads it, in the reader's order, and
+    // this machine's version to compare theirs with. Filled by the caller.
+    std::vector<host_view::Host> all;
+    std::array<std::uint8_t, 3> own_version{};
 
     [[nodiscard]] bool AnyAlert() const noexcept {
         for (const Host& host : shown) {
@@ -65,6 +71,7 @@ struct View {
     for (std::size_t i = 0; i < chosen.count; ++i) {
         const peer::HostRow& row = table.hosts[chosen.index[i]];
         Host host;
+        host.peer = row.peer;
         host.name = row.name;
         host.presence = candidates[chosen.index[i]].presence;
         host.alert = candidates[chosen.index[i]].alert;

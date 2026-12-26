@@ -312,6 +312,17 @@ ProtectionDecision ProtectionController::RestorePersistedSafeLatch() {
     return decision;
 }
 
+ProtectionDecision ProtectionController::DriverReset() {
+    // With an invalid configuration there is no safe power to trust, and with
+    // no headroom there is none to apply.
+    if (state_ == ProtectionState::Fault || state_ == ProtectionState::MonitorOnly) {
+        return CurrentDecision();
+    }
+    driver_reset_ = true;
+    ResetPredictor();
+    return Trip(TripReason::DriverReset, 0.0, 0.0);
+}
+
 ProtectionDecision ProtectionController::RequestRestore(
     const std::int64_t monotonic_ms,
     const int current_temperature_c) {
@@ -330,6 +341,7 @@ ProtectionDecision ProtectionController::RequestRestore(
     }
 
     safe_latched_ = false;
+    driver_reset_ = false;
     state_ = ProtectionState::Armed;
     recovery_since_ms_.reset();
     ResetPredictor();
@@ -368,6 +380,7 @@ const char* ToString(const TripReason reason) noexcept {
         case TripReason::PredictedCrossing: return "PredictedCrossing";
         case TripReason::SchedulerDelaySafety: return "SchedulerDelaySafety";
         case TripReason::TelemetryLossSafety: return "TelemetryLossSafety";
+        case TripReason::DriverReset: return "DriverReset";
     }
     return "Unknown";
 }

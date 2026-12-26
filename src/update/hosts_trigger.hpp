@@ -66,6 +66,8 @@ struct TriggerGate {
                                                     const Decision decision) noexcept {
     if (trigger.release != source_release) return hosts::Answer::OtherRelease;
     if (decision.below_floor) return hosts::Answer::BelowFloor;
+    // Not even forced: a GTG at an address never takes this machine back.
+    if (decision.older_refused) return hosts::Answer::NotNewer;
     if (!trigger.force) {
         if (decision.compare == Compare::SameBuild) return hosts::Answer::AlreadyCurrent;
         if (decision.compare == Compare::Older) return hosts::Answer::NotNewer;

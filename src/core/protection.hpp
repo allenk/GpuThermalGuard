@@ -57,6 +57,7 @@ enum class TripReason {
     PredictedCrossing,
     SchedulerDelaySafety,
     TelemetryLossSafety,
+    DriverReset,
 };
 
 struct ProtectionDecision {
@@ -79,12 +80,20 @@ public:
     [[nodiscard]] ProtectionDecision SensorUnavailable(std::int64_t monotonic_ms);
     [[nodiscard]] ProtectionDecision SensorRecovered();
     [[nodiscard]] ProtectionDecision RestorePersistedSafeLatch();
+    // The driver reported a reset. Trips from any state that can act, at any
+    // temperature, and holds the latch for the reader alone to release: a card
+    // that failed at 45 C has nothing to cool down to.
+    [[nodiscard]] ProtectionDecision DriverReset();
     [[nodiscard]] ProtectionDecision RequestRestore(
         std::int64_t monotonic_ms,
         int current_temperature_c);
 
     [[nodiscard]] ProtectionState state() const noexcept { return state_; }
     [[nodiscard]] bool safe_latched() const noexcept { return safe_latched_; }
+    // Latched by a driver reset: automatic restore does not apply.
+    [[nodiscard]] bool driver_reset_latched() const noexcept {
+        return safe_latched_ && driver_reset_;
+    }
     [[nodiscard]] int recovery_temperature_c() const noexcept;
     // Owner-thread only; preserve prediction samples and reject safety states.
     [[nodiscard]] bool UpdateWorkingConfig(const ProtectionConfig& config);
@@ -107,6 +116,7 @@ private:
     ProtectionConfig config_;
     ProtectionState state_{ProtectionState::Armed};
     bool safe_latched_{false};
+    bool driver_reset_{false};
     int predictive_hits_{0};
     std::optional<std::int64_t> recovery_since_ms_;
     std::optional<std::int64_t> sensor_unavailable_since_ms_;

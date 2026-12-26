@@ -18,8 +18,10 @@
 #include "core/protection.hpp"
 #include "core/restore_prompt_gate.hpp"
 #include "core/restore_policy.hpp"
+#include "core/settings_check.hpp"
 #include "nvml/nvml_loader.hpp"
 #include "resources/resource.h"
+#include "settings/settings.hpp"
 #include "settings/ui_preferences.hpp"
 #include "ipc/protocol.hpp"
 #include "tray/history_chart.hpp"
@@ -36,7 +38,16 @@
 #include "topapp/alert_rule.hpp"
 #include "topapp/board.hpp"
 #include "topapp/sampler.hpp"
+#include "wingpu/sampler.hpp"
 #include "tray/hosts_controller.hpp"
+#ifdef GTG_FEATURE_CKP
+#include "ckp/watcher.hpp"
+#include "topapp/jobs.hpp"
+#endif
+#ifdef GTG_FEATURE_MCP
+#include "tray/agent_access.hpp"
+#include "tray/agent_resource.h"
+#endif
 #ifdef GTG_FEATURE_UPDATE
 #include "update/hosts_updates.hpp"
 #include "update/tray_updates.hpp"
@@ -45,7 +56,11 @@
 
 namespace gtg::tray {
 
-class MainDialog final : public ATL::CDialogImpl<MainDialog>, public WTL::CMessageFilter {
+class MainDialog final : public ATL::CDialogImpl<MainDialog>,
+#ifdef GTG_FEATURE_MCP
+                         private AgentDesk,
+#endif
+                         public WTL::CMessageFilter {
 public:
     enum { IDD = IDD_MAIN };
     BOOL PreTranslateMessage(MSG* message) override { return IsDialogMessage(message); }
@@ -93,9 +108,11 @@ public:
         COMMAND_ID_HANDLER(IDC_HOSTS, OnHosts)
         COMMAND_ID_HANDLER(IDM_TRAY_HOSTS, OnHosts)
         COMMAND_ID_HANDLER(IDM_TRAY_HOSTS_LOG, OnTrayHostsLog)
+        COMMAND_ID_HANDLER(IDM_TRAY_RESTORE_POWER, OnTrayRestorePower)
         COMMAND_HANDLER(IDC_OSD_SCALE, CBN_SELCHANGE, OnOsdScaleChanged)
         COMMAND_HANDLER(IDC_OSD_SCALE, CBN_DROPDOWN, OnOsdScaleDropDown)
         COMMAND_HANDLER(IDC_OSD_CARD, BN_CLICKED, OnOsdCardToggle)
+        COMMAND_HANDLER(IDC_OSD_OPACITY, CBN_SELCHANGE, OnOsdOpacityChanged)
         COMMAND_HANDLER(IDC_NORMAL_POWER, EN_CHANGE, OnProtectionSettingChanged)
         COMMAND_HANDLER(IDC_SAFE_POWER, EN_CHANGE, OnProtectionSettingChanged)
         COMMAND_HANDLER(IDC_TRIGGER_TEMP, EN_CHANGE, OnProtectionSettingChanged)
@@ -105,11 +122,15 @@ public:
         COMMAND_ID_HANDLER(IDM_TRAY_OPEN, OnTrayOpen)
         COMMAND_ID_HANDLER(IDM_TRAY_REFRESH, OnTrayRefresh)
         COMMAND_ID_HANDLER(IDM_TRAY_OPEN_LOG, OnTrayOpenLog)
+        COMMAND_ID_HANDLER(IDM_TRAY_DRIVER_EVENT, OnTrayDriverEvent)
         COMMAND_ID_HANDLER(IDM_TRAY_TOGGLE_OSD, OnTrayToggleOsd)
         COMMAND_ID_HANDLER(IDM_TRAY_CAPTURE_SNAPSHOT, OnManualSnapshot)
         COMMAND_ID_HANDLER(IDM_TRAY_RESET_OSD_LAYOUT, OnResetOsdLayout)
         COMMAND_ID_HANDLER(IDM_TRAY_DEEP_MEMORY_CLEAN, OnDeepMemoryClean)
         COMMAND_ID_HANDLER(IDM_TRAY_EXIT, OnTrayExit)
+#ifdef GTG_FEATURE_MCP
+        COMMAND_ID_HANDLER(IDM_TRAY_AGENT, OnTrayAgent)
+#endif
 #ifdef GTG_FEATURE_UPDATE
         COMMAND_RANGE_HANDLER(IDM_TRAY_UPDATE_CHECK, IDM_TRAY_UPDATE_SETTINGS, OnUpdateCommand)
 #endif
@@ -198,8 +219,16 @@ private:
     void UpdateTopApps(std::uint64_t now_ms);
     void ClearTopApps();
     // On the same tick: keeps the sampler's Details on exactly while the
-    // OSD's Details is open, and hands its table over.
-    void UpdateTopAppDetails();
+    // OSD's Details is open or an agent has asked for the apps, and hands its
+    // table over.
+    void UpdateTopAppDetails(std::uint64_t now_ms);
+#ifdef GTG_FEATURE_CKP
+    // Before the top-app tick: the watcher runs exactly while the sampler
+    // does, and its last reading becomes the jobs the sampler groups by.
+    void TickCkp();
+    // After it: the block under Details, and the jobs named to paired hosts.
+    void PublishCkp(std::uint64_t now_ms);
+#endif
     LRESULT OnResetOsdLayout(WORD, WORD, HWND, BOOL&);
     LRESULT OnDeepMemoryClean(WORD, WORD, HWND, BOOL&);
     LRESULT OnDeepCleanDone(UINT, WPARAM, LPARAM, BOOL&);
@@ -215,6 +244,8 @@ private:
     LRESULT OnOverlayHotkey(WORD, WORD, HWND, BOOL&);
     LRESULT OnHosts(WORD, WORD, HWND, BOOL&);
     LRESULT OnTrayHostsLog(WORD, WORD, HWND, BOOL&);
+    LRESULT OnTrayRestorePower(WORD, WORD, HWND, BOOL&);
+    LRESULT OnTrayDriverEvent(WORD, WORD, HWND, BOOL&);
     // Sleep and sign-out: paired hosts are told this machine is going, so
     // they show it offline rather than lost.
     LRESULT OnPowerBroadcast(UINT, WPARAM, LPARAM, BOOL&);
@@ -231,6 +262,8 @@ private:
     LRESULT OnOsdScaleDropDown(WORD, WORD, HWND, BOOL&);
     LRESULT OnOsdCardToggle(WORD, WORD, HWND, BOOL&);
     void RefreshOsdScaleChoices();
+    LRESULT OnOsdOpacityChanged(WORD, WORD, HWND, BOOL&);
+    void RefreshOsdOpacityChoices();
     LRESULT OnProtectionSettingChanged(WORD, WORD, HWND, BOOL&);
     LRESULT OnManualSnapshot(WORD, WORD, HWND, BOOL&);
     LRESULT OnResetTriggerCount(WORD, WORD, HWND, BOOL&);
@@ -239,6 +272,18 @@ private:
     LRESULT OnTrayOpenLog(WORD, WORD, HWND, BOOL&);
     LRESULT OnTrayToggleOsd(WORD, WORD, HWND, BOOL&);
     LRESULT OnTrayExit(WORD, WORD, HWND, BOOL&);
+#ifdef GTG_FEATURE_MCP
+    LRESULT OnTrayAgent(WORD, WORD, HWND, BOOL&);
+    void AllowAgents(const settings::AgentPreference& preference);
+    // What an agent is answered from: this window's own state.
+    [[nodiscard]] agent::Situation AgentSituation() override;
+    [[nodiscard]] agent_answers::Readings AgentReadings() override;
+    [[nodiscard]] std::string AgentVersion() override;
+    [[nodiscard]] std::optional<std::string> AgentTopApps() override;
+    [[nodiscard]] std::string AgentHosts(std::uint64_t now_ms) override;
+    [[nodiscard]] protection::LocalProtectionWorker& AgentWorker() override;
+    void AgentApplied(const protection::LocalProtectionWorker::ApplyCompletion& done) override;
+#endif
 #ifdef GTG_FEATURE_UPDATE
     LRESULT OnUpdateCommand(WORD, WORD id, HWND, BOOL&);
     void StartUpdates();
@@ -258,10 +303,21 @@ private:
     void RevealProtectionWithoutActivation();
     void RefreshSnapshot();
     void RenderUnavailable(const std::wstring& status);
+    // Without an NVIDIA GPU: open Windows' own readings and tell the OSD which
+    // of the GPU's records they give.
+    void StartWindowsGpu();
     void RenderSnapshot(const nvml::DeviceSnapshot& snapshot);
     void ApplyFirstRunDefaults(const nvml::DeviceSnapshot& snapshot);
     void HandleLocalProtection();
+    // While a working limit is being tried: at what limit and until when, for
+    // the status line or the tray icon's tooltip. Empty otherwise.
+    [[nodiscard]] std::wstring TrialStatus(const protection::WorkerSnapshot& snapshot);
     void PollApplyCompletion();
+    // The worker has put these settings in force: they are the window's now.
+    void AdoptSettings(const protection::LocalProtectionWorker::ApplyCompletion& done);
+    [[nodiscard]] CardLimits CurrentCardLimits() const;
+    // The fields differ from the settings in force.
+    [[nodiscard]] bool SettingsEdited() const;
     void JournalSnapshot(const nvml::DeviceSnapshot& snapshot,
                          const ProtectionDecision* decision = nullptr);
     void HandleServiceResponse(const ipc::Response& response);
@@ -337,6 +393,21 @@ private:
     // Details is open on the OSD. With the top-app setting off the sampler
     // thread runs for Details alone and is stopped when it closes.
     bool top_app_details_open_{};
+#ifdef GTG_FEATURE_CKP
+    // cmdkeeper's live jobs, read on a thread of its own. Without cmdkeeper
+    // nothing here ever holds anything.
+    ckp::Watcher ckp_watcher_;
+    ckp::Reading ckp_reading_;
+    // The jobs last handed to the sampler, once it has taken them.
+    std::optional<topapp::JobRoots> ckp_roots_;
+    // The job each record in alert names (the sampler's job leaders), and,
+    // while Details is open, what each job holds.
+    std::array<std::optional<std::wstring>, topapp::kRecordCount> ckp_named_{};
+    std::vector<topapp::JobFigures> ckp_figures_;
+    bool ckp_details_open_{};
+    bool ckp_start_failed_{};
+    std::uint64_t last_work_publish_ms_{};
+#endif
     // Paired GTGs. The link thread exists only while Hosts is on.
     HostsController hosts_;
 #ifdef GTG_FEATURE_UPDATE
@@ -352,6 +423,23 @@ private:
     std::wstring tray_base_tooltip_;
     std::wstring tray_badge_line_;
 #endif
+#ifdef GTG_FEATURE_MCP
+    // Agents the person has allowed. The pipe and its thread exist only while
+    // something is.
+    AgentAccess agent_{*this};
+    settings::AgentPreference agent_preference_;
+    // The apps' table while an agent asks for it, once it is whole.
+    std::optional<topapp::Details> agent_top_apps_;
+    std::optional<std::uint64_t> agent_top_apps_since_ms_;
+    // The card as last read; nothing while it cannot be.
+    std::optional<nvml::DeviceSnapshot> agent_card_;
+    // The Service's last answer, while it owns the card.
+    ipc::Response agent_service_{};
+#endif
+    // The trial the status line last named, and when it ends as a clock shows
+    // it: worked out once, so the minute does not flicker.
+    std::uint64_t trial_shown_{};
+    std::wstring trial_until_;
     // Hands the dashboard what it draws for Hosts, on the presentation tick.
     void UpdateHostsRecord(std::uint64_t now_ms);
     std::uint64_t last_fps_refresh_ms_{};
@@ -366,6 +454,10 @@ private:
     // No NVIDIA GPU here (protection::NoGpuHere): monitoring only. Never goes
     // back: a GPU that appears gets a fresh Tray.
     bool gpu_absent_{false};
+    // Windows' own GPU readings, only while there is no NVIDIA GPU, and the
+    // last one taken, so a tick that finds the thread publishing shows it again.
+    wingpu::Sampler windows_gpu_;
+    std::optional<wingpu::Reading> windows_gpu_reading_;
     RestorePromptGate restore_prompt_gate_;
     unsigned int trigger_count_{0};
     std::uint32_t test_run_baseline_{0};
@@ -382,6 +474,8 @@ private:
     // indistinguishable from a configured install because LoadResult::loaded
     // was read and then discarded.
     bool first_run_{false};
+    // The settings were loaded or applied, rather than proposed for this card.
+    bool settled_{false};
     bool feature_notice_attempted_{false};
     bool first_run_defaults_applied_{false};
     std::optional<unsigned int> minimum_power_limit_mw_;

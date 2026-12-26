@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "core/restore_policy.hpp"
+#include "core/working_limit.hpp"
 #include "logging/logger.hpp"
 #include "nvml/nvml_loader.hpp"
 #include "settings/settings.hpp"
@@ -104,14 +105,15 @@ LocalProtectionWorker::~LocalProtectionWorker() {
     Stop();
 }
 
-bool LocalProtectionWorker::Start(ProtectionConfig config,
-                                  const bool persisted_safe_latch) {
+bool LocalProtectionWorker::Start(ProtectionConfig config, const PersistedLatch persisted) {
     Stop();
     {
         std::scoped_lock lock(snapshot_mutex_);
         snapshot_ = {};
     }
     apply_stage_.store(0);
+    permitted_restore_stage_.store(0);
+    trial_end_requested_.store(false);
     wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (wake_event_ == nullptr) return false;
     {
@@ -123,8 +125,7 @@ bool LocalProtectionWorker::Start(ProtectionConfig config,
     gpu_absent_.store(false);
     running_.store(true);
     try {
-        thread_ = std::thread(&LocalProtectionWorker::Run, this,
-                              std::move(config), persisted_safe_latch);
+        thread_ = std::thread(&LocalProtectionWorker::Run, this, std::move(config), persisted);
     } catch (...) {
         running_.store(false);
         {
@@ -152,12 +153,17 @@ void LocalProtectionWorker::RequestManualRestore() noexcept {
     if (wake_event_ != nullptr) SetEvent(wake_event_);
 }
 
-bool LocalProtectionWorker::RequestApply(const ProtectionConfig& config) {
+bool LocalProtectionWorker::RequestApply(const ProtectionConfig& config,
+                                         const std::int64_t trial_ms) {
     if (!running_.load() || gpu_absent_.load() ||
         apply_stage_.load(std::memory_order_acquire) != 0) {
         return false;
     }
+    // An end asked for before this was about the trial this one replaces; one
+    // asked for after it ends this one as soon as it has begun.
+    trial_end_requested_.store(false);
     apply_config_ = config;
+    apply_trial_ms_ = trial_ms;
     apply_stage_.store(1, std::memory_order_release);
     return true; // next ordinary 200 ms tick; never alter the deadline cadence
 }
@@ -167,6 +173,27 @@ std::optional<LocalProtectionWorker::ApplyCompletion> LocalProtectionWorker::Tak
     auto result = apply_completion_;
     apply_stage_.store(0, std::memory_order_release);
     return result;
+}
+
+void LocalProtectionWorker::RequestTrialEnd() noexcept {
+    trial_end_requested_.store(true);
+}
+
+bool LocalProtectionWorker::RequestPermittedRestore() noexcept {
+    if (!running_.load() || gpu_absent_.load() ||
+        permitted_restore_stage_.load(std::memory_order_acquire) != 0) {
+        return false;
+    }
+    permitted_restore_stage_.store(1, std::memory_order_release);
+    return true;
+}
+
+std::optional<LocalProtectionWorker::PermittedRestore>
+LocalProtectionWorker::TakePermittedRestore() noexcept {
+    if (permitted_restore_stage_.load(std::memory_order_acquire) != 2) return std::nullopt;
+    const PermittedRestore outcome = permitted_restore_;
+    permitted_restore_stage_.store(0, std::memory_order_release);
+    return outcome;
 }
 
 WorkerSnapshot LocalProtectionWorker::Snapshot() const {
@@ -186,8 +213,7 @@ bool LocalProtectionWorker::TryPublish(const WorkerSnapshot& snapshot) {
     return true;
 }
 
-void LocalProtectionWorker::Run(ProtectionConfig config,
-                                const bool persisted_safe_latch) noexcept {
+void LocalProtectionWorker::Run(ProtectionConfig config, const PersistedLatch persisted) noexcept {
     const auto thread_policy = timing::ConfigureProtectionThread(
         L"GpuThermalGuard Protection");
     (void)logging::TryInfo(std::format(
@@ -232,9 +258,24 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
     ProtectionController controller(config);
     bool safe_limit_verified = false;
     const bool restarting_after_fault = supervision::TakeRecoveryLatch();
-    const bool recovery_latch = persisted_safe_latch || restarting_after_fault;
+    // A driver reset an earlier run heard of. Without a safe power there is
+    // nothing to hold, and the note is dropped rather than kept for a
+    // configuration it was never about.
+    const bool reset_known = supervision::TakeDriverReset() || persisted.driver_reset;
+    const bool reset_latch = reset_known && controller.state() == ProtectionState::Armed;
+    if (reset_known && !reset_latch) {
+        std::wstring ignored;
+        (void)settings::SaveDriverResetLatch(false, ignored);
+        supervision::ReportSafePower(supervision::SafePower::NotConfigured, 0);
+    }
+    const bool recovery_latch = persisted.safe || restarting_after_fault || reset_latch;
     if (recovery_latch) {
-        (void)controller.RestorePersistedSafeLatch();
+        if (reset_latch) {
+            (void)controller.DriverReset();
+            published.last_trip_reason = TripReason::DriverReset;
+        } else {
+            (void)controller.RestorePersistedSafeLatch();
+        }
         published.last_power_action_succeeded =
             nvml.SetBoundPowerLimitWatts(static_cast<unsigned int>(config.safe_power_w));
         safe_limit_verified = published.last_power_action_succeeded;
@@ -247,7 +288,17 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
             (void)logging::TryError(std::format(
                 L"worker failed to restore persisted safe power: {}", Widen(published.error)));
         }
+        if (reset_latch) {
+            (void)logging::TryWarning(std::format(
+                L"driver reset before this start; safe power {} W {} until restored by hand",
+                config.safe_power_w, safe_limit_verified ? L"held" : L"NOT verified yet"));
+        }
     }
+    WorkingLimitCheck working_limit;
+    working_limit.Arm();
+    // The settings a trial borrows from. Without a trial they are `config`.
+    ProtectionConfig saved = config;
+    Trial trial;
 
     HANDLE timer = CreateDeadlineTimer();
     if (timer == nullptr) {
@@ -277,15 +328,85 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
     timing::LatencyWindow<512> publication_window;
     const std::uint64_t initial_log_drops = logging::DeferredDroppedCount();
 
+    // Safe power for a decision that asks for it: written, read back, and only
+    // then persisted, counted and called protected.
+    const auto apply_safe_power = [&](const ProtectionDecision& decision, const bool new_episode,
+                                      const std::optional<int> temperature,
+                                      const std::int64_t wake_qpc, const std::int64_t now_ms,
+                                      const std::int64_t scheduler_delay_ms) {
+        if (new_episode) safe_episode_counted = false;
+        const std::int64_t action_begin = QpcNow();
+        const bool applied =
+            nvml.SetBoundPowerLimitWatts(static_cast<unsigned int>(config.safe_power_w));
+        const std::int64_t action_end = QpcNow();
+        intervention_window.Add(ToMicroseconds(action_end - wake_qpc, frequency));
+        published.last_power_action_succeeded = applied;
+        safe_limit_verified = applied;
+        published.last_trip_reason = decision.trip_reason;
+        if (applied) {
+            std::wstring ignored;
+            (void)settings::SaveSafeLatch(true, ignored);
+            if (!safe_episode_counted) {
+                ++published.trigger_count;
+                ++published.trip_sequence;
+                safe_episode_counted = true;
+                (void)settings::SaveTriggerCount(published.trigger_count, ignored);
+            }
+        } else {
+            published.error = nvml.last_error();
+        }
+        last_safe_retry_ms = now_ms;
+        (void)logging::TryWarning(
+            std::format(L"TRIGGER worker reason={} temp={} C rise={:.2f} C/s predicted={:.1f} C; "
+                        L"requested={} W result={} action_us={} wake_delay_ms={}",
+                        Widen(ToString(decision.trip_reason)),
+                        temperature ? std::to_wstring(*temperature) : L"unavailable",
+                        decision.rise_c_per_s, decision.predicted_temperature_c,
+                        config.safe_power_w, applied ? L"verified" : L"failed",
+                        ToMicroseconds(action_end - action_begin, frequency), scheduler_delay_ms));
+    };
+
+    // Puts the saved settings back after a trial, or says why not yet.
+    const auto end_trial = [&](const std::optional<int> temperature,
+                               const std::int64_t sample_age_ms) {
+        const int tried_w = config.normal_power_w;
+        const TrialReturn returned = ReturnFromTrial(
+            controller, config, saved, temperature, sample_age_ms,
+            [&] {
+                return nvml.SetBoundPowerLimitWatts(static_cast<unsigned int>(saved.normal_power_w),
+                                                    L"local-trial-end");
+            },
+            [&] {
+                published.error = nvml.last_error();
+                return nvml.SetBoundPowerLimitWatts(static_cast<unsigned int>(saved.safe_power_w),
+                                                    L"local-trial-safe-fallback");
+            },
+            safe_limit_verified);
+        if (returned == TrialReturn::Waiting) return returned;
+        trial.Clear();
+        published.last_power_action_succeeded =
+            returned == TrialReturn::Returned || safe_limit_verified;
+        if (returned == TrialReturn::WriteFailed) {
+            std::wstring ignored;
+            (void)settings::SaveSafeLatch(true, ignored);
+        }
+        (void)logging::TryInfo(std::format(
+            L"TRIAL {} W over; saved limit {} W {}", tried_w, saved.normal_power_w,
+            returned == TrialReturn::Returned ? L"verified" : L"NOT verified; safe power asked"));
+        return returned;
+    };
+
+    std::int64_t last_reading_ms = -1;
     while (!stop_requested_.load()) {
         if (!ArmDeadline(timer, next_deadline, frequency)) {
             published.error = "SetWaitableTimerEx failed";
             break;
         }
-        HANDLE handles[]{wake_event_, timer};
-        const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        HANDLE handles[]{wake_event_, timer, supervision::DriverResetEvent()};
+        const DWORD handle_count = handles[2] != nullptr ? 3U : 2U;
+        const DWORD wait = WaitForMultipleObjects(handle_count, handles, FALSE, INFINITE);
         if (stop_requested_.load()) break;
-        if (wait != WAIT_OBJECT_0 && wait != WAIT_OBJECT_0 + 1) {
+        if (wait >= WAIT_OBJECT_0 + handle_count) {
             published.error = "WaitForMultipleObjects failed";
             break;
         }
@@ -294,10 +415,36 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
         const std::int64_t wake_lateness_ticks =
             std::max<std::int64_t>(0, wake_qpc - next_deadline);
         wake_window.Add(ToMicroseconds(wake_lateness_ticks, frequency));
+
+        // Before the temperature read: on a driver that has just been reset the
+        // read can hang, and the reset itself is reason enough.
+        if (supervision::TakeDriverReset()) {
+            const bool new_episode = !controller.safe_latched();
+            const auto reset = controller.DriverReset();
+            if (reset.action == ProtectionAction::ApplySafePower) {
+                apply_safe_power(reset, new_episode, std::nullopt, wake_qpc,
+                                 ToMilliseconds(wake_qpc, frequency), 0);
+                std::wstring ignored;
+                (void)settings::SaveDriverResetLatch(true, ignored);
+            } else {
+                supervision::ReportSafePower(supervision::SafePower::NotConfigured, 0);
+            }
+        }
+
+        // A press of Restore wakes this thread at once, so it can fall in the
+        // millisecond of the reading before it. The controller counts in
+        // milliseconds and takes a time that stands still for a broken clock:
+        // the cooling time would start again and the press come to nothing. A
+        // reading this soon after another one can wait for the next one.
+        for (int i = 0; i < 4 && ToMilliseconds(QpcNow(), frequency) <= last_reading_ms; ++i) {
+            Sleep(1);
+        }
+
         const std::int64_t read_begin = QpcNow();
         auto temperature = nvml.ReadBoundTemperature();
         const std::int64_t read_end = QpcNow();
         const std::int64_t now_ms = ToMilliseconds(read_end, frequency);
+        last_reading_ms = now_ms;
         if (temperature) missing_since.reset();
         else if (!missing_since) missing_since = now_ms;
         const std::int64_t scheduler_delay_ms = ToMilliseconds(
@@ -316,6 +463,7 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
                 reapply_safe = controller.SensorRecovered().action ==
                     ProtectionAction::ApplySafePower;
                 sensor_unavailable = false;
+                working_limit.Arm();
             }
             decision = controller.ObserveTemperature(
                 now_ms, *temperature, scheduler_delay_ms);
@@ -335,41 +483,28 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
         }
 
         if (decision.action == ProtectionAction::ApplySafePower) {
-            if (!published.safe_latched) safe_episode_counted = false;
-            const std::int64_t action_begin = QpcNow();
-            const bool applied = nvml.SetBoundPowerLimitWatts(
-                static_cast<unsigned int>(config.safe_power_w));
-            const std::int64_t action_end = QpcNow();
-            intervention_window.Add(ToMicroseconds(action_end - wake_qpc, frequency));
-            published.last_power_action_succeeded = applied;
-            safe_limit_verified = applied;
-            published.last_trip_reason = decision.trip_reason;
-            if (applied) {
-                std::wstring ignored;
-                (void)settings::SaveSafeLatch(true, ignored);
-                if (!safe_episode_counted) {
-                    ++published.trigger_count;
-                    ++published.trip_sequence;
-                    safe_episode_counted = true;
-                    (void)settings::SaveTriggerCount(published.trigger_count, ignored);
-                }
-            } else {
-                published.error = nvml.last_error();
-            }
-            last_safe_retry_ms = now_ms;
-            (void)logging::TryWarning(std::format(
-                L"TRIGGER worker reason={} temp={} C rise={:.2f} C/s predicted={:.1f} C; "
-                L"requested={} W result={} action_us={} wake_delay_ms={}",
-                Widen(ToString(decision.trip_reason)),
-                temperature ? std::to_wstring(*temperature) : L"unavailable",
-                decision.rise_c_per_s, decision.predicted_temperature_c,
-                config.safe_power_w, applied ? L"verified" : L"failed",
-                ToMicroseconds(action_end - action_begin, frequency), scheduler_delay_ms));
+            apply_safe_power(decision, !published.safe_latched, temperature, wake_qpc, now_ms,
+                             scheduler_delay_ms);
+        }
+
+        // A trip ends a trial: whatever restores the card later restores it to
+        // the saved limit.
+        if (trial.Running() && controller.safe_latched()) {
+            (void)logging::TryInfo(
+                std::format(L"TRIAL {} W ended by a trip; saved limit {} W applies after it",
+                            config.normal_power_w, saved.normal_power_w));
+            config = saved;
+            trial.Clear();
         }
 
         if (apply_stage_.load(std::memory_order_acquire) == 1) {
             ApplyCompletion completion;
+            completion.trial = apply_trial_ms_ > 0;
             completion.config = apply_config_;
+            if (completion.trial) {
+                completion.config = saved;
+                completion.config.normal_power_w = apply_config_.normal_power_w;
+            }
             const auto age = ToMilliseconds(QpcNow() - read_begin, frequency);
             completion.result = ApplyWorkingPower(controller, config, completion.config,
                 temperature, age, [&] {
@@ -384,6 +519,7 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
                     if (!ok) { try { completion.detail += L"; safe fallback: " + Widen(nvml.last_error()); } catch (...) {} }
                     return ok;
                 }, [&] {
+                    if (completion.trial) return true; // on loan: nothing to save
                     try { return settings::Save(config, completion.detail); }
                     catch (...) { return false; } // hardware already verified: active, not saved
                 });
@@ -395,17 +531,38 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
                 if (!settings::SaveSafeLatch(true, latch_error)) completion.detail += L"; " + latch_error;
                 decision = controller.RestorePersistedSafeLatch();
                 last_safe_retry_ms = 0; // existing verification/counting path handles the new latch
+                config = saved;
+                trial.Clear();
+            } else if (completion.result.status != ApplyStatus::Rejected && completion.trial) {
+                trial.Begin(now_ms, apply_trial_ms_);
+            } else if (completion.result.status != ApplyStatus::Rejected) {
+                saved = config;
+                trial.Clear();
+                // Nothing is latched here, so a note of an earlier reset is one
+                // that monitoring alone could not act on. This is a new choice.
+                std::wstring ignored;
+                (void)settings::SaveDriverResetLatch(false, ignored);
             }
             (void)logging::TryInfo(std::format(
-                L"APPLY working={} W result={} safe_fallback_verified={} detail={}",
-                completion.config.normal_power_w, static_cast<int>(completion.result.status),
+                L"APPLY working={} W trial_s={} result={} safe_fallback_verified={} detail={}",
+                completion.config.normal_power_w, completion.trial ? apply_trial_ms_ / 1000 : 0,
+                static_cast<int>(completion.result.status),
                 completion.result.safe_verified, completion.detail));
             apply_completion_ = std::move(completion);
             apply_stage_.store(2, std::memory_order_release);
         }
 
+        if (trial_end_requested_.exchange(false)) trial.CallOff(now_ms);
+        if (trial.Over(now_ms)) {
+            const auto age = ToMilliseconds(QpcNow() - read_begin, frequency);
+            if (end_trial(temperature, age) == TrialReturn::WriteFailed) {
+                decision = controller.RestorePersistedSafeLatch();
+                last_safe_retry_ms = 0;
+            }
+        }
+
         restore_budget.ObserveLatch(controller.safe_latched());
-        if (temperature.has_value() &&
+        if (temperature.has_value() && !controller.driver_reset_latched() &&
             ShouldAutomaticallyRestore(config.auto_restore, decision.state) &&
             restore_budget.CanAttempt(now_ms)) {
             const auto restore = RestoreWithSafeFallback(controller,
@@ -428,6 +585,7 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
             decision = restore.decision;
             if (restore.attempted) published.last_power_action_succeeded = restore.verified;
             if (restore.verified) {
+                (void)controller.UpdateWorkingConfig(config);  // as for a restore by hand
                 safe_episode_counted = false;
                 safe_limit_verified = false;
                 std::wstring ignored;
@@ -444,8 +602,18 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
             }
         }
 
-        if (temperature.has_value() && manual_restore_requested_.exchange(false)) {
+        // A permitted program presses the reader's button, and only where the
+        // reader would be offered it. Refused, it touches nothing: the cooling
+        // time, the restore attempts and the latch are as they were.
+        const bool permitted_asked = permitted_restore_stage_.load(std::memory_order_acquire) == 1;
+        const bool permitted_now = permitted_asked && temperature.has_value() &&
+                                   controller.state() == ProtectionState::ReadyToRestore &&
+                                   !controller.driver_reset_latched();
+        PermittedRestore permitted_outcome = PermittedRestore::Refused;
+        if (temperature.has_value() &&
+            (manual_restore_requested_.exchange(false) || permitted_now)) {
             restore_budget.ResetForManualRequest();
+            const bool was_driver_reset = controller.driver_reset_latched();
             const auto restore = RestoreWithSafeFallback(controller,
                 ToMilliseconds(QpcNow(), frequency), *temperature, safe_limit_verified, [&] {
                     const bool verified = nvml.SetBoundPowerLimitWatts(
@@ -464,12 +632,23 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
                         static_cast<unsigned int>(config.safe_power_w), L"local-manual-safe-fallback");
                 });
             decision = restore.decision;
+            if (permitted_now && restore.attempted) {
+                permitted_outcome =
+                    restore.verified ? PermittedRestore::Restored : PermittedRestore::WriteFailed;
+            }
             if (restore.verified) {
+                // A trial that ended in this trip may have armed a card whose
+                // saved settings only monitor.
+                (void)controller.UpdateWorkingConfig(config);
                 safe_episode_counted = false;
                 safe_limit_verified = false;
                 std::wstring ignored;
                 (void)settings::SaveSafeLatch(false, ignored);
                 published.last_power_action_succeeded = true;
+                if (was_driver_reset) {
+                    (void)settings::SaveDriverResetLatch(false, ignored);
+                    supervision::ReportSafePower(supervision::SafePower::Released, 0);
+                }
                 (void)logging::TryInfo(std::format(
                     L"worker manual restore verified: {} W; trips retained={}; rearmed",
                     config.normal_power_w, published.trigger_count));
@@ -480,6 +659,10 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
                     ? L"worker manual restore failed; safe fallback verified; latch retained"
                     : L"worker manual restore failed; safe fallback UNVERIFIED; latch retained");
             }
+        }
+        if (permitted_asked) {
+            permitted_restore_ = permitted_outcome;
+            permitted_restore_stage_.store(2, std::memory_order_release);
         }
 
         if (decision.safe_latched &&
@@ -522,7 +705,42 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
             last_safe_retry_ms = now_ms;
         }
 
+        // After everything that protects: the card may be above the configured
+        // limit because a reset or a restart put it back to its default.
+        if (temperature.has_value() &&
+            working_limit.Due(now_ms, controller.state(), controller.safe_latched())) {
+            const auto current_limit = nvml.ReadBoundPowerLimitMillwatts();
+            if (current_limit && !ExceedsWorkingLimit(*current_limit, config.normal_power_w)) {
+                working_limit.Settled();
+            } else if (current_limit) {
+                const bool lowered = nvml.SetBoundPowerLimitWatts(
+                    static_cast<unsigned int>(config.normal_power_w), L"local-lower-to-working");
+                if (lowered)
+                    working_limit.Settled();
+                else
+                    working_limit.Failed(now_ms);
+                (void)logging::TryWarning(
+                    std::format(L"LIMIT card at {:.0f} W, above the configured {} W; lowered={}{}",
+                                *current_limit / 1000.0, config.normal_power_w,
+                                lowered ? L"verified" : L"failed",
+                                working_limit.GaveUp() ? L"; not trying again" : L""));
+            } else {
+                working_limit.Failed(now_ms);
+            }
+        }
+
         restore_budget.ObserveLatch(controller.safe_latched());
+        published.driver_reset_latched = controller.driver_reset_latched();
+        published.trial.reset();
+        if (trial.Running()) {
+            published.trial = TrialSnapshot{config.normal_power_w, saved.normal_power_w,
+                                            trial.RemainingMs(now_ms), trial.Sequence()};
+        }
+        if (published.driver_reset_latched) {
+            supervision::ReportSafePower(safe_limit_verified ? supervision::SafePower::Verified
+                                                             : supervision::SafePower::Unverified,
+                                         static_cast<unsigned int>(config.safe_power_w));
+        }
         published.auto_restore_exhausted = controller.safe_latched() && restore_budget.exhausted();
         published.state = decision.safe_latched && !safe_limit_verified
             ? ProtectionState::Fault : decision.state;
@@ -574,6 +792,16 @@ void LocalProtectionWorker::Run(ProtectionConfig config,
         published.missed_deadlines += cadence.total_missed_periods;
         next_deadline = cadence.next_deadline_ticks;
     }
+
+    // GTG is closing, or the Service takes over: a trial does not outlive the
+    // one who would end it.
+    if (trial.Running() && !controller.safe_latched()) {
+        trial.CallOff(ToMilliseconds(QpcNow(), frequency));
+        const std::int64_t read_begin = QpcNow();
+        const auto temperature = nvml.ReadBoundTemperature();
+        (void)end_trial(temperature, ToMilliseconds(QpcNow() - read_begin, frequency));
+    }
+    published.trial.reset();
 
     CancelWaitableTimer(timer);
     CloseHandle(timer);

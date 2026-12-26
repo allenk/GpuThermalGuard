@@ -177,6 +177,10 @@ struct Link::State {
         std::optional<update::hosts::TriggerBody> trigger_out;
         int trigger_rounds{};
 #endif
+#ifdef GTG_FEATURE_CKP
+        std::optional<HostWork> work;
+        std::uint64_t work_ms{};
+#endif
     };
 
     explicit State(Link& owner) : link(owner) {}
@@ -222,6 +226,12 @@ struct Link::State {
     std::optional<HostState> local;
 #ifdef GTG_FEATURE_UPDATE
     std::optional<update::hosts::StatusBody> update_local;
+#endif
+#ifdef GTG_FEATURE_CKP
+    std::optional<HostWork> work_local;
+    std::uint64_t work_local_ms{};
+    // Rounds the empty work still goes out with (kWorkQuietRounds).
+    int work_quiet_rounds{};
 #endif
 
     Peer* Find(const std::uint64_t peer) noexcept {
@@ -331,10 +341,29 @@ struct Link::State {
 #ifdef GTG_FEATURE_UPDATE
             if (link.update_mailbox_) update_local = link.update_mailbox_;
 #endif
+#ifdef GTG_FEATURE_CKP
+            if (link.work_mailbox_) {
+                work_local = link.work_mailbox_;
+                work_local_ms = link.work_mailbox_ms_;
+            }
+#endif
         }
         if (suspended || muted || !local) return;
         HostState out = *local;
         out.name = self.name;
+#ifdef GTG_FEATURE_CKP
+        // What goes out after the state this round: the jobs named, or, once
+        // none is, nothing for a few more rounds.
+        std::optional<HostWork> work_out;
+        const bool fresh = work_local_ms >= now || now - work_local_ms <= kWorkFreshMs;
+        if (work_local && !work_local->entries.empty() && fresh) {
+            work_out = work_local;
+            work_quiet_rounds = kWorkQuietRounds;
+        } else if (work_quiet_rounds > 0) {
+            --work_quiet_rounds;
+            work_out = HostWork{};
+        }
+#endif
         for (Peer& peer : peers) {
             if (!peer.pair.endpoint) continue;
             const auto key = SendKey(peer);
@@ -345,6 +374,14 @@ struct Link::State {
             }
 #ifdef GTG_FEATURE_UPDATE
             SendUpdate(peer, *key);
+#endif
+#ifdef GTG_FEATURE_CKP
+            if (work_out) {
+                const SealedHeader work_header{Type::Work, self.id, session, ++sequence, WallMs()};
+                if (const auto datagram = SealWork(crypto, *key, work_header, *work_out)) {
+                    SendTo(*peer.pair.endpoint, *datagram);
+                }
+            }
 #endif
         }
     }
@@ -481,6 +518,9 @@ struct Link::State {
         if (!opened.authentic) return;
         // Authentic but not a state this version reads: nothing of it is used.
         if (header->type == Type::State && !opened.state) return;
+#ifdef GTG_FEATURE_CKP
+        if (header->type == Type::Work && !opened.work) return;
+#endif
         peer->guard.Accept(*header);
         if (verdict == Verdict::NewSession) peer->receive_key = key;
         peer->clock_skew_ms.reset();
@@ -502,6 +542,11 @@ struct Link::State {
         } else if (header->type == Type::UpdateTrigger) {
             peer->update_trigger = opened.update_trigger;
             peer->update_trigger_ms = now;
+#endif
+#ifdef GTG_FEATURE_CKP
+        } else if (header->type == Type::Work) {
+            peer->work = std::move(opened.work);
+            peer->work_ms = now;
 #endif
         } else {
             peer->heard.goodbye_ms = now;
@@ -525,6 +570,9 @@ struct Link::State {
 #ifdef GTG_FEATURE_UPDATE
             case Type::UpdateStatus:
             case Type::UpdateTrigger:
+#endif
+#ifdef GTG_FEATURE_CKP
+            case Type::Work:
 #endif
                 OnSealed(datagram, source, now);
                 break;
@@ -702,6 +750,10 @@ struct Link::State {
             row.update_trigger = peer.update_trigger;
             row.update_trigger_ms = peer.update_trigger_ms;
 #endif
+#ifdef GTG_FEATURE_CKP
+            row.work = peer.work;
+            row.work_ms = peer.work_ms;
+#endif
             table.hosts.push_back(std::move(row));
         }
         if (invitation) {
@@ -828,6 +880,15 @@ void Link::Trigger(const std::uint64_t peer, const update::hosts::TriggerBody& t
     command.peer = peer;
     command.trigger = trigger;
     Post(std::move(command));
+}
+#endif
+
+#ifdef GTG_FEATURE_CKP
+void Link::PublishWork(const HostWork& work, const std::uint64_t now_ms) {
+    std::unique_lock lock(mailbox_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    work_mailbox_ = work;
+    work_mailbox_ms_ = now_ms;
 }
 #endif
 

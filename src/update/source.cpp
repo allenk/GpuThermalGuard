@@ -82,6 +82,36 @@ std::wstring Wide(const std::string_view ascii) {
     return std::wstring(ascii.begin(), ascii.end());
 }
 
+// What a failed read from a GTG at an address tells the reader.
+std::wstring HostFetchProblem(const FetchResult& fetched, const std::wstring_view what,
+                              const std::wstring_view where) {
+    switch (fetched.status) {
+        case FetchResult::Status::Ok:
+            return {};
+        case FetchResult::Status::Missing:
+            return localization::Format(L"{} 沒有提供 {}", L"{} does not offer {}", where, what);
+        case FetchResult::Status::TooLarge:
+            return localization::Format(L"{} 提供的 {} 太大", L"{} from {} is too large", what,
+                                        where);
+        case FetchResult::Status::Refused:
+            return localization::Format(L"{} 把 {} 導向別處，不接受",
+                                        L"{} redirected {} elsewhere, which is refused", where,
+                                        what);
+        case FetchResult::Status::Failed:
+            break;
+    }
+    if (fetched.http_status != 0) {
+        return localization::Format(L"無法從 {} 讀取 {}（HTTP {}）",
+                                    L"{} cannot be read from {} (HTTP {})", what, where,
+                                    fetched.http_status);
+    }
+    return localization::Format(
+        L"連不到 {}，讀不到 {}（錯誤 {}）：那台的 GTG 有沒有開啟提供、這台在不在它的允許清單上",
+        L"{} cannot be reached for {} (error {}): is it serving, and is this machine on its "
+        L"allow list?",
+        where, what, fetched.error);
+}
+
 // What a failed read from GitHub tells the reader.
 std::wstring FetchProblem(const FetchResult& fetched, const std::wstring_view what,
                           const bool latest) {
@@ -150,12 +180,28 @@ UpdateSource FolderSource(std::wstring folder) {
     return source;
 }
 
+UpdateSource HostSource(const HostAddress& host, const std::wstring_view agent) {
+    UpdateSource source;
+    source.kind = UpdateSource::Kind::Host;
+    source.location = L"http://" + FormatIpv4(host.address) + L":" + std::to_wstring(host.port);
+    source.policy = {};
+    source.policy.http_host = FormatIpv4(host.address);
+    source.policy.http_port = host.port;
+    source.agent = std::wstring(agent);
+    return source;
+}
+
 UpdateSource SourceOf(const std::wstring& configured, const std::wstring_view agent) {
-    return configured.empty() ? ReleasesSource(agent) : FolderSource(configured);
+    if (configured.empty()) return ReleasesSource(agent);
+    if (const auto host = ParseHostSource(configured)) return HostSource(*host, agent);
+    return FolderSource(configured);
 }
 
 std::wstring Describe(const UpdateSource& source) {
     if (source.kind == UpdateSource::Kind::Folder) return source.location;
+    if (source.kind == UpdateSource::Kind::Host) {
+        return localization::Format(L"GTG（{}）", L"GTG at {}", source.location.substr(7));
+    }
     std::wstring_view name(source.location);
     if (const std::size_t at = name.find(L"github.com/"); at != std::wstring_view::npos) {
         name = name.substr(at + 11);
@@ -164,11 +210,13 @@ std::wstring Describe(const UpdateSource& source) {
 }
 
 std::wstring ManifestUrl(const UpdateSource& source) {
+    if (source.kind == UpdateSource::Kind::Host) return source.location + L"/" + kManifestFileName;
     return source.location + L"/releases/latest/download/" + kManifestFileName;
 }
 
 std::wstring ReleaseFileUrl(const UpdateSource& source, const Version& version,
                             const std::string_view name) {
+    if (source.kind == UpdateSource::Kind::Host) return source.location + L"/" + Wide(name);
     return source.location + L"/releases/download/v" + Wide(FormatVersion(version)) + L"/" +
            Wide(name);
 }
@@ -195,6 +243,10 @@ bool IsValidSource(const std::wstring_view source) noexcept {
     }
     // A host and a share at least.
     return segments >= 2;
+}
+
+bool IsConfigurableSource(const std::wstring_view source) noexcept {
+    return IsValidSource(source) || ParseHostSource(source).has_value();
 }
 
 ReadResult ReadBounded(const std::filesystem::path& file, const std::uint64_t max_bytes) {
@@ -257,6 +309,16 @@ SourceManifest ReadManifest(const UpdateSource& source, const Sha256& sha) {
         }
         return ParseFetched(fetched.bytes, sha, L"GitHub");
     }
+    if (source.kind == UpdateSource::Kind::Host) {
+        const FetchResult fetched =
+            FetchBounded(ManifestUrl(source), kMaxManifestBytes, source.policy, source.agent);
+        if (fetched.status != FetchResult::Status::Ok) {
+            result.problem = HostFetchProblem(fetched, kManifestFileName, Describe(source));
+            result.detail = FetchDetail(fetched);
+            return result;
+        }
+        return ParseFetched(fetched.bytes, sha, Describe(source));
+    }
     if (!IsValidSource(source.location)) {
         result.problem = localization::Select(L"更新來源不是有效的 UNC 路徑",
                                               L"The update source is not a valid UNC path");
@@ -309,10 +371,17 @@ StageResult Stage(const UpdateSource& source, const Manifest& manifest,
                   const Sha256& sha) {
     StageResult result;
     const bool releases = source.kind == UpdateSource::Kind::Releases;
+    const bool host = source.kind == UpdateSource::Kind::Host;
     if (releases && !variant.dir.empty()) {
         result.problem = localization::Select(L"GitHub 的清單把檔案放在資料夾裡，發佈沒有資料夾",
                                               L"The GitHub manifest puts files in a folder, and a "
                                               L"release has none");
+        return result;
+    }
+    if (host && !variant.dir.empty()) {
+        result.problem = localization::Select(L"那台 GTG 的清單把檔案放在資料夾裡，它沒有資料夾",
+                                              L"That GTG's manifest puts files in a folder, and it "
+                                              L"serves none");
         return result;
     }
     result.folder = work / L"staged" / ReleaseFolderName(manifest.release);
@@ -328,11 +397,12 @@ StageResult Stage(const UpdateSource& source, const Manifest& manifest,
     }
     for (const ManifestFile& file : variant.files) {
         ReadResult read;
-        if (releases) {
+        if (releases || host) {
             FetchResult fetched = FetchBounded(ReleaseFileUrl(source, manifest.version, file.name),
                                                file.size, source.policy, source.agent);
             if (fetched.status != FetchResult::Status::Ok) {
-                result.problem = FetchProblem(fetched, Wide(file.name), false);
+                result.problem = host ? HostFetchProblem(fetched, Wide(file.name), Describe(source))
+                                      : FetchProblem(fetched, Wide(file.name), false);
                 return result;
             }
             read.status = ReadResult::Status::Ok;

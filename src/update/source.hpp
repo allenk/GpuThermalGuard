@@ -10,11 +10,13 @@
 #include <vector>
 
 #include "update/digest.hpp"
+#include "update/host_address.hpp"
 #include "update/http.hpp"
 #include "update/manifest.hpp"
 
 // Reading an update source: the releases of GTG's public repository on GitHub,
-// or a UNC folder the administrator set, each holding gtg-update.json and the
+// a UNC folder the administrator set, or another GTG on the local network at
+// the address the administrator set, each holding gtg-update.json and the
 // files it names. Every read is bounded by what the manifest allows, and a file
 // is staged from the bytes that were hashed, never copied from the source a
 // second time: the source can change between a check and a copy, and a copy
@@ -31,37 +33,44 @@ struct UpdateSource {
         Releases,
         // A UNC folder.
         Folder,
+        // Another GTG, serving the build it runs: the manifest and the files
+        // flat under http://<private IPv4>:<port>/.
+        Host,
     };
 
     Kind kind{Kind::Releases};
-    // The repository's URL, or the folder.
+    // The repository's URL, the folder, or http://<address>:<port>.
     std::wstring location{kPublicRepository};
-    // For Releases: GitHub and the hosts its downloads redirect to.
+    // For Releases: GitHub and the hosts its downloads redirect to. For Host:
+    // that one address and port.
     FetchPolicy policy;
-    // For Releases: the user agent, GpuThermalGuard/<version>.
+    // For Releases and Host: the user agent, GpuThermalGuard/<version>.
     std::wstring agent{L"GpuThermalGuard"};
 };
 
 // The public repository; `agent` names this build.
 [[nodiscard]] UpdateSource ReleasesSource(std::wstring_view agent);
 [[nodiscard]] UpdateSource FolderSource(std::wstring folder);
-// What the administrator set: empty is the public repository.
+[[nodiscard]] UpdateSource HostSource(const HostAddress& host, std::wstring_view agent);
+// What the administrator set: empty is the public repository, an address is
+// that GTG, anything else a folder.
 [[nodiscard]] UpdateSource SourceOf(const std::wstring& configured, std::wstring_view agent);
-// For the reader: "GitHub (allenk/GpuThermalGuard)" or the folder.
+// For the reader: "GitHub (allenk/GpuThermalGuard)", the folder, or the address.
 [[nodiscard]] std::wstring Describe(const UpdateSource& source);
 
 [[nodiscard]] std::wstring ManifestUrl(const UpdateSource& source);
-// A release's files are under its tag, v<version>.
+// A release's files are under its tag, v<version>; a GTG's beside its
+// manifest.
 [[nodiscard]] std::wstring ReleaseFileUrl(const UpdateSource& source, const Version& version,
                                           std::string_view name);
 
-// A folder is read every 15 minutes; GitHub once a day, which is plenty for
-// releases and keeps an installed base from asking it all the time.
+// A folder or a GTG is read every 15 minutes; GitHub once a day, which is
+// plenty for releases and keeps an installed base from asking it all the time.
 inline constexpr std::uint64_t kFolderCheckIntervalMs = 15 * 60'000;
 inline constexpr std::uint64_t kReleasesCheckIntervalMs = 24 * 60 * 60'000;
 
 [[nodiscard]] constexpr std::uint64_t CheckIntervalMs(const UpdateSource::Kind kind) noexcept {
-    return kind == UpdateSource::Kind::Folder ? kFolderCheckIntervalMs : kReleasesCheckIntervalMs;
+    return kind == UpdateSource::Kind::Releases ? kReleasesCheckIntervalMs : kFolderCheckIntervalMs;
 }
 
 // After a failed check the next one comes within the hour: a machine that
@@ -72,6 +81,23 @@ inline constexpr std::uint64_t kRetryAfterFailureMs = 60 * 60'000;
                                                   const bool failed) noexcept {
     const std::uint64_t interval = CheckIntervalMs(kind);
     return failed && interval > kRetryAfterFailureMs ? kRetryAfterFailureMs : interval;
+}
+
+// How long a background step may take to make `reads` reads from the source
+// before the Tray stops waiting for it. A read from a folder has no limit of
+// its own, and a manifest or a build there takes seconds when the share
+// answers at all. An HTTP read ends at its own deadline, at most one step
+// (30 s) past it; this only backs that up.
+inline constexpr std::uint64_t kFolderReadLimitMs = 2 * 60'000;
+inline constexpr std::uint64_t kHttpReadMarginMs = 60'000;
+
+[[nodiscard]] constexpr std::uint64_t ReadLimitMs(const UpdateSource::Kind kind,
+                                                  const std::uint64_t http_deadline_ms,
+                                                  const std::uint64_t reads) noexcept {
+    const std::uint64_t each = kind == UpdateSource::Kind::Folder
+                                   ? kFolderReadLimitMs
+                                   : http_deadline_ms + kHttpReadMarginMs;
+    return each * (reads == 0 ? 1 : reads);
 }
 
 // The SHA-256 of the certificate the public releases are signed with: the
@@ -86,12 +112,20 @@ inline constexpr Digest kPublicReleaseSigner{
 
 // The certificate staged files must be signed with: the administrator's pin
 // for any source when one is set; otherwise the public releases' own for
-// GitHub; none for a folder without a pin.
+// GitHub and for a GTG at an address, which is never without one; none for a
+// folder without a pin.
 [[nodiscard]] constexpr std::optional<Digest> PinInEffect(const std::optional<Digest>& configured,
                                                           const UpdateSource::Kind kind) noexcept {
     if (configured) return configured;
-    if (kind == UpdateSource::Kind::Releases) return kPublicReleaseSigner;
+    if (kind != UpdateSource::Kind::Folder) return kPublicReleaseSigner;
     return std::nullopt;
+}
+
+// A GTG at an address never takes this machine to an older version, whoever
+// asks: the address is the least trusted kind of source, and an older build,
+// though signed, may carry what a newer one fixed.
+[[nodiscard]] constexpr bool RefusesOlder(const UpdateSource::Kind kind) noexcept {
+    return kind == UpdateSource::Kind::Host;
 }
 
 // \\host\share, optionally followed by folders: what an elevated GTG can reach
@@ -99,6 +133,8 @@ inline constexpr Digest kPublicReleaseSigner{
 // "." or ".." folder, no characters Windows refuses in a name; at most 260
 // characters; one trailing backslash is allowed.
 [[nodiscard]] bool IsValidSource(std::wstring_view source) noexcept;
+// What may be stored as a source: a valid UNC path or a GTG's address.
+[[nodiscard]] bool IsConfigurableSource(std::wstring_view source) noexcept;
 
 struct ReadResult {
     enum class Status {
@@ -126,6 +162,7 @@ struct SourceManifest {
 
 // A folder: refuses one that is not a valid UNC path, then LoadManifest.
 // Releases: the latest release's gtg-update.json, then ParseManifest.
+// Host: the GTG's gtg-update.json, then ParseManifest.
 [[nodiscard]] SourceManifest ReadManifest(const UpdateSource& source, const Sha256& sha);
 
 // Reads and checks gtg-update.json in a folder, whatever kind of path it is.
@@ -152,8 +189,8 @@ struct StageResult {
 
 // Reads each file of the variant from the source into memory, checks its size
 // and SHA-256 against the manifest, and writes those bytes as a new file into
-// <work>\staged\<release:16>\, which is emptied first. A release has no
-// folders: a variant with a dir is refused there.
+// <work>\staged\<release:16>\, which is emptied first. A release and a GTG
+// have no folders: a variant with a dir is refused there.
 [[nodiscard]] StageResult Stage(const UpdateSource& source, const Manifest& manifest,
                                 const ManifestVariant& variant, const std::filesystem::path& work,
                                 const Sha256& sha);

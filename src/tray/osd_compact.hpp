@@ -264,6 +264,77 @@ constexpr bool IsOptional(Metric metric) noexcept {
            metric == Metric::Hosts;
 }
 
+// A set of records, one bit each.
+using RecordMask = std::uint32_t;
+
+[[nodiscard]] constexpr RecordMask RecordBit(const Metric metric) noexcept {
+    return RecordMask{1} << static_cast<unsigned>(metric);
+}
+
+// The records whose readings come from the NVIDIA GPU. With no NVIDIA GPU
+// they have no source, and a record with no source is not placed: four empty
+// records said nothing a reader could use.
+inline constexpr RecordMask kNvidiaRecords = RecordBit(Metric::Temperature) |
+                                             RecordBit(Metric::Power) | RecordBit(Metric::Vram) |
+                                             RecordBit(Metric::Gpu);
+
+// The reader's background opacity: how opaque the panel is, in percent. The
+// look from before the choice existed is 85 -- its panel runs from alpha 220
+// (86 %) at the top to 200 at the bottom -- so every alpha drawn before is the
+// alpha at 85, and a lower step scales it down. It scales the panel and the
+// plates under records; text, curves, outlines and a raised plate (a signal,
+// not background) keep their alpha.
+inline constexpr int kOriginalOpacityPercent = 85;
+
+[[nodiscard]] constexpr std::uint8_t BackgroundAlpha(const std::uint8_t base,
+                                                     const int percent) noexcept {
+    const int clamped =
+        percent < 0 ? 0 : (percent > kOriginalOpacityPercent ? kOriginalOpacityPercent : percent);
+    return static_cast<std::uint8_t>((base * clamped + kOriginalOpacityPercent / 2) /
+                                     kOriginalOpacityPercent);
+}
+
+// A plate under a record. A raised one is a signal, not background, and keeps
+// its alpha whatever the reader chose; a plain one fades with the background.
+[[nodiscard]] constexpr std::uint8_t PlateAlpha(const std::uint8_t plain,
+                                                const std::uint8_t raised, const bool is_raised,
+                                                const int percent) noexcept {
+    return is_raised ? raised : BackgroundAlpha(plain, percent);
+}
+
+// The panel. At 100 it is solid, top to bottom: nothing behind it blends into
+// the OSD, on the desktop or in a game. Between 85 and 100 each alpha rises
+// from its original value towards solid in proportion, so the panel's top is
+// as opaque as the step says and the gradient flattens on the way; the plates
+// keep their original tint, as over the solid panel. It never reaches alpha 0:
+// Windows sends the pointer through a layered window's pixels whose alpha is 0,
+// so a fully clear panel would let clicks and drags fall to the window below
+// except where text is drawn. Alpha 1 cannot be seen and still keeps the
+// pointer.
+[[nodiscard]] constexpr std::uint8_t PanelAlpha(const std::uint8_t base,
+                                                const int percent) noexcept {
+    if (percent >= 100) return 255;
+    if (percent > kOriginalOpacityPercent) {
+        constexpr int kSpan = 100 - kOriginalOpacityPercent;
+        const int rise = (255 - base) * (percent - kOriginalOpacityPercent);
+        return static_cast<std::uint8_t>(base + (rise + kSpan / 2) / kSpan);
+    }
+    const std::uint8_t alpha = BackgroundAlpha(base, percent);
+    return alpha == 0 ? std::uint8_t{1} : alpha;
+}
+
+// Without an NVIDIA GPU, the GPU's records Windows itself can still read come
+// back. Power never does: Windows gives it only as a percentage of a budget it
+// does not name, and the record is in watts.
+[[nodiscard]] constexpr RecordMask UnsourcedWithout(const bool gpu, const bool vram,
+                                                    const bool temperature) noexcept {
+    RecordMask unsourced = kNvidiaRecords;
+    if (gpu) unsourced &= ~RecordBit(Metric::Gpu);
+    if (vram) unsourced &= ~RecordBit(Metric::Vram);
+    if (temperature) unsourced &= ~RecordBit(Metric::Temperature);
+    return unsourced;
+}
+
 [[nodiscard]] constexpr int WidestRow(const Placement& placed) noexcept {
     int widest = 0;
     for (int row = 0; row < placed.rows; ++row) {
@@ -339,10 +410,16 @@ constexpr Placement Resolve(const Layout& layout, Enabled&& enabled) noexcept {
 // `show_network` and `show_hosts` default to off, which keeps every existing
 // caller meaning what it meant before those records existed. Hosts is placed
 // only while Hosts is on and at least one host is paired. The five thermal
-// records have no switch: falling through to `true` is their answer.
+// records have no switch: falling through to `true` is their answer, unless
+// the machine has no source for them (`unsourced`). That is a fact of the
+// machine, not a setting, so the stored layout is never rewritten for it and
+// every record returns to its place when a source appears.
 constexpr Placement Resolve(const Layout& layout, bool show_ram, bool show_fps,
-                            bool show_network = false, bool show_hosts = false) noexcept {
-    return Resolve(layout, [show_ram, show_fps, show_network, show_hosts](const Metric metric) {
+                            bool show_network = false, bool show_hosts = false,
+                            RecordMask unsourced = 0) noexcept {
+    return Resolve(layout, [show_ram, show_fps, show_network, show_hosts,
+                            unsourced](const Metric metric) {
+        if ((unsourced & RecordBit(metric)) != 0) return false;
         if (metric == Metric::Ram) return show_ram;
         if (metric == Metric::Fps) return show_fps;
         if (metric == Metric::Network) return show_network;
@@ -775,6 +852,13 @@ constexpr Layout RestoreLayout(const std::optional<std::uint64_t> stored,
 inline constexpr int kLaneStrideQuarterDip = 187;   // 46.75 dip
 
 [[nodiscard]] constexpr int ExpandedHeight(const int count) noexcept {
+    // Fewer than five records happens only on a machine with no source for
+    // the GPU's (`kNvidiaRecords`). Their lanes keep the five-record height,
+    // rounded up: carrying the rule below down would give one lane 199 dip.
+    if (count < kCellsPerRow) {
+        const int lanes = count < 0 ? 0 : count;
+        return 31 + (lanes * (Height(false) - 31) + kCellsPerRow - 1) / kCellsPerRow;
+    }
     const int squeezed = Height(false) + (count - kCellsPerRow) * 25;
     const int stacked = 31 + (count * kLaneStrideQuarterDip + 3) / 4;
     return squeezed > stacked ? squeezed : stacked;

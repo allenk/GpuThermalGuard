@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 
 $watchdog = 3000
 $env:GTG_STANDIN_WATCHDOG_MS = "$watchdog"
+$env:GTG_STANDIN_SINGLETON = "Local\GtgUpdateStandin.Supervisor.$PID"
 
 function Copy-Variant([string]$source, [string]$target, [string]$name) {
     $bytes = [IO.File]::ReadAllBytes($source)
@@ -118,7 +119,7 @@ try {
     Check 'pinned' 'as a recovery' ($starts.Count -ge 2 -and $starts[1] -eq 1) "recovery=$($starts[1])"
 } finally {
     Stop-Sandbox
-    Remove-Item Env:\GTG_STANDIN_WATCHDOG_MS -ErrorAction SilentlyContinue
+    Remove-Item Env:\GTG_STANDIN_WATCHDOG_MS, Env:\GTG_STANDIN_SINGLETON -ErrorAction SilentlyContinue
 }
 
 $results | Format-Table -AutoSize -Wrap | Out-String -Width 200

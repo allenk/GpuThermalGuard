@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -58,7 +59,29 @@ struct OsdPreference {
     // would mean a different physical size on every monitor, which is the
     // opposite of what somebody setting it once intends.
     int scale_percent{};
+    // OsdBackgroundOpacity: how opaque the OSD's panel is, in percent. Absent
+    // means the default, the look before the choice existed.
+    int background_opacity{85};
 };
+
+// The OSD background opacity: how opaque the panel is, in percent. 100 is
+// solid -- some readers see a translucent OSD render badly (text fringes, a
+// game blending what is behind it), and a solid panel blends with nothing.
+// 95 and 90 let only a little through: over a white page or scene, 85 lets the
+// white wash the panel out. 85 is the look from before the choice existed, and
+// the default. Listed from most opaque to least, as the dropdown shows them.
+inline constexpr int kOsdBackgroundOpacityDefault = 85;
+inline constexpr int kOsdBackgroundOpacitySteps[] = {100, 95, 90, 85, 70, 55, 40, 20, 0};
+
+// A stored opacity that is not one of the steps reads as the default, never as
+// the nearest step: a number written by a later version should not silently
+// become a look nobody chose.
+[[nodiscard]] constexpr int SanitizeOsdBackgroundOpacity(const int stored) noexcept {
+    for (const int step : kOsdBackgroundOpacitySteps) {
+        if (step == stored) return stored;
+    }
+    return kOsdBackgroundOpacityDefault;
+}
 
 // The scale the OSD should draw at, resolved from what was stored and the
 // display it is on. A pure function because it is the whole of the decision
@@ -144,6 +167,40 @@ struct HostsPreference {
     bool log{false};
 };
 
+// What a program without administrator rights may ask GTG for on the person's
+// behalf (HKLM, where such a program cannot write). Nothing unless ticked in
+// GTG's window.
+struct AgentPreference {
+    bool read{};
+    bool tune{};     // the working limit, inside the range below
+    bool protect{};  // safe power, trigger temperature, Auto Restore
+    bool release{};  // the Restore button
+    int minimum_w{};
+    int maximum_w{};
+
+    [[nodiscard]] bool operator==(const AgentPreference&) const = default;
+};
+
+inline constexpr int kMaxAgentWatts = 10'000;
+
+[[nodiscard]] constexpr bool IsValidAgentRange(const int minimum_w, const int maximum_w) noexcept {
+    return minimum_w >= 1 && minimum_w <= maximum_w && maximum_w <= kMaxAgentWatts;
+}
+
+// What both allow: a save that fails halfway, or a crash during one, leaves
+// less allowed than either, never more.
+[[nodiscard]] constexpr AgentPreference Narrower(const AgentPreference& before,
+                                                 const AgentPreference& after) noexcept {
+    AgentPreference both;
+    both.minimum_w = (std::max)(before.minimum_w, after.minimum_w);
+    both.maximum_w = (std::min)(before.maximum_w, after.maximum_w);
+    both.read = before.read && after.read;
+    both.tune = before.tune && after.tune && both.minimum_w <= both.maximum_w;
+    both.protect = before.protect && after.protect;
+    both.release = before.release && after.release;
+    return both;
+}
+
 // A pair as stored. The key arrives already protected (DPAPI); this layer
 // never holds one in the clear.
 struct StoredHost {
@@ -161,6 +218,22 @@ struct StoredHost {
 [[nodiscard]] bool Save(const ProtectionConfig& config, std::wstring& error);
 [[nodiscard]] bool LoadSafeLatch() noexcept;
 [[nodiscard]] bool SaveSafeLatch(bool latched, std::wstring& error);
+// A driver reset nobody has cleared: the next start holds safe power until the
+// reader restores it. Written as the reset is heard of, before anything knows
+// whether safe power went through, so it is never a claim of protection.
+[[nodiscard]] bool LoadDriverResetLatch() noexcept;
+[[nodiscard]] bool SaveDriverResetLatch(bool latched, std::wstring& error);
+// The last System log record handled; none before the first run.
+[[nodiscard]] std::optional<std::uint64_t> LoadDriverEventMark() noexcept;
+[[nodiscard]] bool SaveDriverEventMark(std::uint64_t record) noexcept;
+// The last one the reader was told how to look into; none before the first run
+// that knows of it.
+[[nodiscard]] std::optional<std::uint64_t> LoadDriverEventReviewed() noexcept;
+[[nodiscard]] bool SaveDriverEventReviewed(std::uint64_t record) noexcept;
+// The program in front at a driver event, as "record|file name": the log does
+// not have it. Empty without one.
+[[nodiscard]] std::wstring LoadDriverEventProgram();
+[[nodiscard]] bool SaveDriverEventProgram(const std::wstring& text) noexcept;
 [[nodiscard]] unsigned int LoadTriggerCount() noexcept;
 [[nodiscard]] bool SaveTriggerCount(unsigned int count, std::wstring& error);
 [[nodiscard]] TriggerTestRun LoadTriggerTestRun() noexcept;
@@ -177,6 +250,7 @@ struct StoredHost {
 [[nodiscard]] bool SaveCompactTiny(bool tiny, std::wstring& error);
 [[nodiscard]] bool SaveOsdCard(bool card, std::wstring& error);
 [[nodiscard]] bool SaveOsdScale(int scale_percent, std::wstring& error);
+[[nodiscard]] bool SaveOsdBackgroundOpacity(int percent, std::wstring& error);
 [[nodiscard]] bool LoadFpsEnabled() noexcept;
 [[nodiscard]] bool SaveFpsEnabled(bool enabled, std::wstring& error);
 [[nodiscard]] bool LoadRamEnabled() noexcept;
@@ -231,6 +305,10 @@ struct StoredHost {
 [[nodiscard]] bool SaveHost(const StoredHost& host, std::wstring& error);
 [[nodiscard]] bool RemoveHost(std::uint64_t peer, std::wstring& error);
 [[nodiscard]] bool SaveHostsOrder(const std::vector<std::uint64_t>& order, std::wstring& error);
+// A value that is missing, of another type or out of range allows nothing.
+[[nodiscard]] AgentPreference LoadAgentPreference() noexcept;
+// On failure what is stored allows no more than both the old and the new do.
+[[nodiscard]] bool SaveAgentPreference(const AgentPreference& preference, std::wstring& error);
 [[nodiscard]] bool LoadFeatureNoticeSerial(std::uint32_t& serial) noexcept;
 [[nodiscard]] bool SaveFeatureNoticeSerial(std::uint32_t serial, std::wstring& error);
 

@@ -8,9 +8,13 @@
 #include <winver.h>
 #include <dxgi.h>
 #include <tlhelp32.h>
+#ifdef GTG_FEATURE_CKP
+#include <winternl.h>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <format>
 #include <iterator>
 #include <map>
@@ -22,6 +26,7 @@
 #include "logging/logger.hpp"
 #include "topapp/app_name.hpp"
 #include "topapp/cpu_ledger.hpp"
+#include "topapp/gpu_adapter.hpp"
 #include "topapp/leader.hpp"
 #include "topapp/memory_counters.hpp"
 #include "topapp/network_meter.hpp"
@@ -67,6 +72,31 @@ std::uint64_t Join(const FILETIME& time) noexcept {
     return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
 }
 
+#ifdef GTG_FEATURE_CKP
+// The process that created `process`, by id: the basic information's
+// InheritedFromUniqueProcessId, which winternl.h declares as Reserved3. The
+// limited-query handle the sweep already opens is enough. ntdll is in every
+// process, so resolving it adds nothing to the import table.
+static_assert(offsetof(PROCESS_BASIC_INFORMATION, Reserved3) == 0x28,
+              "the parent's id follows UniqueProcessId in the x64 layout");
+
+std::optional<std::uint32_t> ParentPid(const HANDLE process) noexcept {
+    using Query = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+    static const Query query = [] {
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll == nullptr
+                   ? nullptr
+                   : reinterpret_cast<Query>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
+    }();
+    if (query == nullptr) return std::nullopt;
+    PROCESS_BASIC_INFORMATION basic{};
+    ULONG returned = 0;
+    if (query(process, ProcessBasicInformation, &basic, sizeof(basic), &returned) < 0)
+        return std::nullopt;
+    return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(basic.Reserved3));
+}
+#endif
+
 // The calling thread's own CPU time, user and kernel, in milliseconds. It
 // advances in clock ticks (about 15.6 ms), resolution enough against a 50 ms
 // budget over five sweeps.
@@ -95,48 +125,86 @@ constexpr std::uint32_t Wanted(const std::uint32_t mask, const bool details) noe
     return details ? kAllRecords : mask;
 }
 
-struct Adapter {
-    // As PDH spells it in instance names.
-    std::wstring luid;
-    // Its dedicated video memory: what Details measures VRAM against.
-    std::uint64_t dedicated_bytes{};
+// The NVIDIA adapters DXGI lists: how many, and the last one. Unknown (-1) when
+// DXGI could not be asked, which is not the same as none.
+struct NvidiaAdapters {
+    int count{-1};
+    std::optional<GpuAdapter> last;
 };
 
-// The NVIDIA adapter, if there is exactly one. Two are the multi-GPU case the
-// plan defers: guessing which one GTG is watching would put another GPU's apps
-// on the record, so the answer is none and the GPU and VRAM records stay
-// silent.
-std::optional<Adapter> SingleNvidiaAdapter() noexcept {
+NvidiaAdapters ListNvidiaAdapters() noexcept {
+    NvidiaAdapters found;
     try {
         const HMODULE dxgi = LoadSystemLibrary(L"dxgi.dll");
         using Create = HRESULT(WINAPI*)(REFIID, void**);
         const auto create = Resolve<Create>(dxgi, "CreateDXGIFactory1");
-        std::optional<Adapter> found;
-        int count = 0;
         IDXGIFactory1* factory = nullptr;
         if (create != nullptr &&
             SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+            found.count = 0;
             for (UINT i = 0;; ++i) {
                 IDXGIAdapter1* adapter = nullptr;
                 if (factory->EnumAdapters1(i, &adapter) != S_OK || adapter == nullptr) break;
                 DXGI_ADAPTER_DESC1 desc{};
                 if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10DE) {
-                    ++count;
-                    found =
-                        Adapter{std::format(L"0x{:08x}_0x{:08x}",
-                                            static_cast<unsigned long>(desc.AdapterLuid.HighPart),
-                                            desc.AdapterLuid.LowPart),
-                                static_cast<std::uint64_t>(desc.DedicatedVideoMemory)};
+                    ++found.count;
+                    GpuAdapter nvidia;
+                    nvidia.luid = PdhLuid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+                    nvidia.memory_bytes = static_cast<std::uint64_t>(desc.DedicatedVideoMemory);
+                    found.last = std::move(nvidia);
                 }
                 adapter->Release();
             }
             factory->Release();
         }
         if (dxgi != nullptr) FreeLibrary(dxgi);
-        return count == 1 ? found : std::nullopt;
     } catch (...) {
-        return std::nullopt;
+        return {};
     }
+    return found;
+}
+
+// The adapter the Windows GPU reader shows, by its own rule, described for
+// the sampler. A few D3DKMT queries, once, on the sampler's thread.
+std::optional<GpuAdapter> ChosenWindowsAdapter() noexcept {
+    const wingpu::Api api = wingpu::ResolveApi();
+    std::vector<wingpu::Adapter> adapters;
+    std::optional<GpuAdapter> found;
+    try {
+        adapters = wingpu::OpenAdapters(api);
+        std::vector<wingpu::AdapterFacts> facts;
+        facts.reserve(adapters.size());
+        for (const wingpu::Adapter& adapter : adapters)
+            facts.push_back(adapter.facts);
+        if (const auto chosen = wingpu::ChooseAdapter(facts)) {
+            const wingpu::Adapter& adapter = adapters[*chosen];
+            std::vector<wingpu::Segment> segments;
+            if (const auto shape = wingpu::QueryShape(api, adapter.luid))
+                segments = wingpu::QuerySegments(api, adapter.luid, shape->segments);
+            found = WindowsGpuAdapter(adapter.luid.HighPart, adapter.luid.LowPart, segments,
+                                      adapter.facts);
+        }
+    } catch (...) {
+        found.reset();
+    }
+    wingpu::CloseAdapters(api, adapters);
+    return found;
+}
+
+// The adapter whose apps Details and the alert names show (ChooseAdapterSource).
+std::optional<GpuAdapter> WatchedAdapter(int& nvidia_count) noexcept {
+    NvidiaAdapters nvidia = ListNvidiaAdapters();
+    nvidia_count = nvidia.count;
+    if (nvidia.count < 0) return std::nullopt;
+    switch (ChooseAdapterSource(nvidia.count)) {
+        case AdapterSource::Nvidia:
+            return std::move(nvidia.last);
+        case AdapterSource::Windows:
+            return ChosenWindowsAdapter();
+        case AdapterSource::None:
+            break;
+    }
+    return std::nullopt;
 }
 
 // The machine's physical memory in bytes, or zero: what Details measures RAM
@@ -212,6 +280,11 @@ struct ProcessFacts {
     std::wstring path;
     std::uint64_t busy_100ns{};
     std::optional<std::uint64_t> private_bytes;
+    std::uint64_t shareable_bytes{};
+#ifdef GTG_FEATURE_CKP
+    // Read only while jobs are set; zero when it could not be.
+    std::uint32_t parent{};
+#endif
 };
 
 // Which services each service host is running, from the service control
@@ -335,6 +408,10 @@ public:
     void Forget() {
         for (Leader& leader : leaders_)
             leader.Reset();
+#ifdef GTG_FEATURE_CKP
+        for (Leader& leader : job_leaders_)
+            leader.Reset();
+#endif
         ledger_.Reset();
         CloseNetwork();
         directories_.clear();
@@ -346,9 +423,41 @@ public:
     void ForgetRecords(const std::uint32_t unnamed, const std::uint32_t unmeasured) {
         for (std::size_t r = 0; r < kRecordCount; ++r) {
             if ((unnamed & (1U << r)) != 0) leaders_[r].Reset();
+#ifdef GTG_FEATURE_CKP
+            if ((unnamed & (1U << r)) != 0) job_leaders_[r].Reset();
+#endif
         }
         if ((unmeasured & Bit(Record::Cpu)) != 0) ledger_.Reset();
     }
+
+#ifdef GTG_FEATURE_CKP
+    // The live jobs from now on. A root keeps its pin while its job keeps its
+    // pid; a job that is gone loses it, and with no jobs left the job leaders
+    // start over.
+    void SetJobs(JobRoots jobs) {
+        jobs_ = std::move(jobs);
+        for (auto it = pins_.begin(); it != pins_.end();) {
+            const auto still = std::find_if(jobs_.begin(), jobs_.end(), [&](const JobRoot& job) {
+                return job.key == it->first && job.pid == it->second.pid && !job.wsl;
+            });
+            it = still == jobs_.end() ? pins_.erase(it) : std::next(it);
+        }
+        if (jobs_.empty()) {
+            for (Leader& leader : job_leaders_)
+                leader.Reset();
+        }
+        jobs_logged_ = false;
+        std::size_t trees = 0;
+        std::size_t wsl = 0;
+        for (const JobRoot& job : jobs_) {
+            if (job.tree) ++trees;
+            if (job.wsl) ++wsl;
+        }
+        // Counts only: no job's name goes into the journal.
+        (void)logging::TryInfo(
+            std::format(L"top app jobs set; jobs={} trees={} wsl={}", jobs_.size(), trees, wsl));
+    }
+#endif
 
     Result Sweep(const std::uint32_t mask, const bool details, const LANGID language) {
         Load();
@@ -378,6 +487,31 @@ public:
                                const double value) {
             if (details) heaviest[static_cast<std::size_t>(column)][key].Offer(pid, value);
         };
+#ifdef GTG_FEATURE_CKP
+        // While jobs are set: what each process holds, and each process's
+        // place among its parents, for the jobs' sums.
+        const bool jobs = !jobs_.empty();
+        std::unordered_map<std::uint32_t, ProcessFigures> figures;
+        std::unordered_map<std::uint32_t, std::optional<ProcessNode>> nodes;
+        parent_reads_ = 0;
+        parent_ms_ = 0.0;
+        const auto figure = [&](const DWORD pid, const std::wstring& key, const Column column,
+                                const double value) {
+            if (!jobs) return;
+            ProcessFigures& held = figures[pid];
+            held.app = key;
+            held.wsl = key == kWslKey;
+            held.values[static_cast<std::size_t>(column)] = value;
+        };
+        const auto note = [&](const DWORD pid, const std::optional<ProcessFacts>& facts) {
+            if (!jobs) return;
+            if (facts) {
+                nodes.insert_or_assign(pid, ProcessNode{facts->identity.created, facts->parent});
+            } else {
+                nodes.emplace(pid, std::nullopt);
+            }
+        };
+#endif
         // The process's group key, or nothing when it cannot be named: it is
         // then not ranked at all.
         const auto remember = [&](const DWORD pid,
@@ -428,6 +562,7 @@ public:
         };
 
         if (want_cpu || want_ram) {
+            std::map<std::wstring, AppMemory> memory;
             DWORD used = 0;
             if (!K32EnumProcesses(pids_.data(), static_cast<DWORD>(pids_.size() * sizeof(DWORD)),
                                   &used)) {
@@ -439,6 +574,9 @@ public:
                 if (pid == 0) continue;
                 ++processes;
                 const auto facts = Query(pid, want_ram);
+#ifdef GTG_FEATURE_CKP
+                note(pid, facts);
+#endif
                 // No identity, or no name: the process is not ranked at all.
                 // Grouping every such process under one key once invented an
                 // app holding 14.7 GB of video memory that did not exist.
@@ -451,17 +589,27 @@ public:
                             ledger_.Update(facts->identity, facts->busy_100ns, logical_)) {
                         groups[static_cast<std::size_t>(Record::Cpu)][key] += *percent;
                         offer(Column::Cpu, key, pid, *percent);
+#ifdef GTG_FEATURE_CKP
+                        figure(pid, key, Column::Cpu, *percent);
+#endif
                         measured |= Bit(Record::Cpu);
                     }
                 }
                 if (want_ram && facts->private_bytes) {
-                    const auto bytes = static_cast<double>(*facts->private_bytes);
-                    groups[static_cast<std::size_t>(Record::Ram)][key] += bytes;
-                    offer(Column::Ram, key, pid, bytes);
+                    memory[key].Add(*facts->private_bytes, facts->shareable_bytes);
+                    offer(Column::Ram, key, pid,
+                          static_cast<double>(*facts->private_bytes + facts->shareable_bytes));
+#ifdef GTG_FEATURE_CKP
+                    figure(pid, key, Column::Ram, static_cast<double>(*facts->private_bytes));
+                    if (jobs) figures[pid].shareable = facts->shareable_bytes;
+#endif
                     measured |= Bit(Record::Ram);
                 }
             }
             ledger_.EndSweep();
+            for (const auto& [key, app] : memory)
+                groups[static_cast<std::size_t>(Record::Ram)][key] =
+                    static_cast<double>(app.Bytes());
         }
 
         if ((want_gpu || want_vram) && adapter_ && query_ != nullptr) {
@@ -478,11 +626,17 @@ public:
                     if (const auto found = key_by_pid.find(pid); found != key_by_pid.end()) {
                         key = &found->second;
                     } else if (const auto facts = Query(pid, false)) {
+#ifdef GTG_FEATURE_CKP
+                        note(pid, facts);
+#endif
                         key = remember(pid, *facts);
                     }
                     if (key == nullptr) continue;
                     groups[static_cast<std::size_t>(record)][*key] += value;
                     offer(ColumnOf(record), *key, pid, value);
+#ifdef GTG_FEATURE_CKP
+                    figure(pid, *key, ColumnOf(record), value);
+#endif
                 }
             };
             if (want_gpu) add(busiest, Record::Gpu);
@@ -501,6 +655,9 @@ public:
                     if (const auto found = key_by_pid.find(pid); found != key_by_pid.end()) {
                         network_keys.emplace(pid, found->second);
                     } else if (const auto facts = Query(pid, false)) {
+#ifdef GTG_FEATURE_CKP
+                        note(pid, facts);
+#endif
                         if (const std::wstring* key = remember(pid, *facts))
                             network_keys.emplace(pid, *key);
                     }
@@ -508,8 +665,16 @@ public:
                 groups[static_cast<std::size_t>(Column::Network)] =
                     NetworkByApp(taken->bytes_by_pid, network_keys, taken->seconds);
                 for (const auto& [pid, bytes] : taken->bytes_by_pid) {
-                    if (const auto key = network_keys.find(pid); key != network_keys.end())
+                    if (const auto key = network_keys.find(pid); key != network_keys.end()) {
                         offer(Column::Network, key->second, pid, static_cast<double>(bytes));
+#ifdef GTG_FEATURE_CKP
+                        // As NetworkByApp rates an app.
+                        if (bytes != 0 && taken->seconds > 0.0) {
+                            figure(pid, key->second, Column::Network,
+                                   static_cast<double>(bytes) / taken->seconds);
+                        }
+#endif
+                    }
                 }
                 network_lost = taken->lost;
                 if (now_ms - network_started_ms_ >= kNetworkWarmupMs)
@@ -540,13 +705,19 @@ public:
             const auto& shown = leaders_[r].Update(now_ms, candidates);
             if (shown) result.names[r] = name_of(*shown);
         }
+#ifdef GTG_FEATURE_CKP
+        if (jobs) Attribute(now_ms, mask, details, measured, figures, nodes, result);
+#endif
 
         if (details) {
             Details table;
             table.processes = processes;
             table.available = Bit(Record::Cpu) | Bit(Record::Ram);
-            if (adapter_ && query_ != nullptr)
-                table.available |= Bit(Record::Gpu) | Bit(Record::Vram);
+            if (adapter_ && query_ != nullptr) {
+                table.available |= Bit(Record::Gpu);
+                // A VRAM share needs the total the record shows.
+                if (adapter_->memory_bytes != 0) table.available |= Bit(Record::Vram);
+            }
             // Available unless Windows refused the trace: one waiting to start
             // again is measuring, not missing.
             if (!network_refused_) table.available |= Bit(Column::Network);
@@ -554,7 +725,7 @@ public:
             double network_total = 0.0;
             for (const auto& [key, rate] : groups[static_cast<std::size_t>(Column::Network)])
                 network_total += rate;
-            table.totals = {100.0, adapter_ ? static_cast<double>(adapter_->dedicated_bytes) : 0.0,
+            table.totals = {100.0, adapter_ ? static_cast<double>(adapter_->memory_bytes) : 0.0,
                             100.0, PhysicalBytes(), network_total};
             table.network_lost = network_lost;
             std::unordered_map<std::wstring, std::uint32_t> members;
@@ -578,9 +749,10 @@ public:
                     if (held == heaviest[c].end() || held->second.pid == 0) continue;
                     Representative& who = row.representatives[c];
                     who.pid = held->second.pid;
+                    const auto identity = identity_by_pid.find(who.pid);
+                    if (identity != identity_by_pid.end()) who.created = identity->second.created;
                     // A process named by what it is -- a VM, the kernel's --
                     // has no executable and no directory of its own.
-                    const auto identity = identity_by_pid.find(who.pid);
                     if (path == path_by_key.end() || identity == identity_by_pid.end()) continue;
                     who.directory = DirectoryOf(identity->second, now_ms, own_token);
                     who.folder = FolderOf(who.directory, path->second, windows_directory_);
@@ -602,6 +774,71 @@ public:
     }
 
 private:
+#ifdef GTG_FEATURE_CKP
+    // The jobs' part of a sweep: each process's job, each job's sums, and per
+    // record in alert the job its job leader names. Processes the sweep did
+    // not read on its own -- a measured process's parents -- are read here,
+    // once each; their parents are kept with their paths.
+    void Attribute(const std::uint64_t now_ms, const std::uint32_t mask, const bool details,
+                   const std::uint32_t measured,
+                   const std::unordered_map<std::uint32_t, ProcessFigures>& figures,
+                   std::unordered_map<std::uint32_t, std::optional<ProcessNode>>& nodes,
+                   Result& result) {
+        const double started = QpcMs();
+        const auto node_of = [&](const std::uint32_t pid) -> std::optional<ProcessNode> {
+            if (const auto known = nodes.find(pid); known != nodes.end()) return known->second;
+            std::optional<ProcessNode> node;
+            if (const auto facts = Query(pid, false))
+                node = ProcessNode{facts->identity.created, facts->parent};
+            nodes.emplace(pid, node);
+            return node;
+        };
+        // A root is pinned to the process first seen under its pid; a later
+        // process given that pid is not the job's.
+        pinned_.assign(jobs_.size(), std::nullopt);
+        for (std::size_t i = 0; i < jobs_.size(); ++i) {
+            const JobRoot& job = jobs_[i];
+            if (job.wsl || job.pid == 0) continue;
+            const std::optional<ProcessNode> node = node_of(job.pid);
+            const auto pin = pins_.find(job.key);
+            if (pin != pins_.end() && pin->second.pid == job.pid) {
+                if (node && node->created == pin->second.created) pinned_[i] = node->created;
+            } else if (node) {
+                pins_.insert_or_assign(job.key, Identity{job.pid, node->created});
+                pinned_[i] = node->created;
+            }
+        }
+        JobMap map(jobs_, pinned_);
+        const JobTotals totals = Total(
+            jobs_, figures, measured,
+            [&](const std::uint32_t pid, const ProcessFigures& held) {
+                return map.Of(pid, held.wsl, node_of);
+            },
+            map);
+        for (std::size_t r = 0; r < kRecordCount; ++r) {
+            if ((mask & (1U << r)) == 0) continue;
+            const auto record = static_cast<Record>(r);
+            const auto& shown =
+                job_leaders_[r].Update(now_ms, JobCandidates(totals, ColumnOf(record)));
+            if (shown) result.work[r] = JobNamed(*shown);
+        }
+        if (details) result.jobs = totals.jobs;
+        // The parent pass, measured once per set of jobs: the first sweep
+        // reads every process's parent, later ones only new processes'.
+        if (!jobs_logged_) {
+            jobs_logged_ = true;
+            std::size_t assigned = 0;
+            for (const JobFigures& job : totals.jobs)
+                assigned += job.processes;
+            (void)logging::TryInfo(std::format(
+                L"top app jobs measured; jobs={} processes={} assigned={} parent_reads={} "
+                L"parent_ms={:.2f} pass_ms={:.2f}",
+                jobs_.size(), figures.size(), assigned, parent_reads_, parent_ms_,
+                QpcMs() - started));
+        }
+    }
+#endif
+
     struct DirectoryEntry {
         std::uint64_t created{};
         std::wstring directory;
@@ -695,6 +932,8 @@ private:
         pdh_.collect = Resolve<decltype(pdh_.collect)>(pdh_.module, "PdhCollectQueryData");
         pdh_.array = Resolve<decltype(pdh_.array)>(pdh_.module, "PdhGetFormattedCounterArrayW");
         pdh_.close = Resolve<decltype(pdh_.close)>(pdh_.module, "PdhCloseQuery");
+        int nvidia_count = -1;
+        adapter_ = WatchedAdapter(nvidia_count);
         if (pdh_.open && pdh_.add && pdh_.collect && pdh_.array && pdh_.close &&
             pdh_.open(nullptr, 0, &query_) == ERROR_SUCCESS) {
             if (pdh_.add(query_, L"\\GPU Engine(*)\\Utilization Percentage", 0, &engine_) !=
@@ -705,6 +944,14 @@ private:
                 query_ = nullptr;
             }
         }
+        // Only on an adapter sharing system memory, where the record counts
+        // shared memory too. Without the counter its apps' VRAM is their
+        // dedicated memory alone, which there is close to nothing.
+        if (query_ != nullptr && adapter_ && adapter_->shared_memory &&
+            pdh_.add(query_, L"\\GPU Process Memory(*)\\Shared Usage", 0, &shared_) !=
+                ERROR_SUCCESS) {
+            shared_ = nullptr;
+        }
         version_.module = LoadSystemLibrary(L"version.dll");
         version_.size =
             Resolve<decltype(version_.size)>(version_.module, "GetFileVersionInfoSizeExW");
@@ -713,12 +960,26 @@ private:
         wchar_t windows[MAX_PATH]{};
         const UINT length = GetWindowsDirectoryW(windows, MAX_PATH);
         if (length > 0 && length < MAX_PATH) windows_directory_.assign(windows, length);
-        adapter_ = SingleNvidiaAdapter();
-        (void)logging::TryInfo(
-            std::format(L"top app sampling ready; gpu_counters={} nvidia_adapter={} app_names={} "
-                        L"logical_processors={}",
-                        query_ != nullptr ? L"yes" : L"no", adapter_ ? L"one" : L"none-or-several",
-                        version_.query != nullptr ? L"yes" : L"no", logical_));
+        const wchar_t* adapter = L"none";
+        if (adapter_) {
+            adapter = adapter_->source == GpuAdapter::Source::Nvidia ? L"nvidia" : L"windows";
+        }
+        const wchar_t* vram = L"none";
+        if (adapter_ && adapter_->memory_bytes != 0) {
+            vram = !adapter_->shared_memory ? L"dedicated"
+                   : shared_ != nullptr     ? L"dedicated+shared"
+                                            : L"dedicated-only";
+        }
+        // What Windows said of the Windows adapter: the reason its VRAM is
+        // read one way or the other.
+        const wchar_t* integrated = L"unknown";
+        if (adapter_ && adapter_->integrated) integrated = *adapter_->integrated ? L"yes" : L"no";
+        (void)logging::TryInfo(std::format(
+            L"top app sampling ready; gpu_counters={} gpu_adapter={} nvidia_adapters={} "
+            L"vram={} integrated={} memory_total_mib={} app_names={} logical_processors={}",
+            query_ != nullptr ? L"yes" : L"no", adapter, nvidia_count, vram, integrated,
+            adapter_ ? adapter_->memory_bytes / (1024ULL * 1024ULL) : 0ULL,
+            version_.query != nullptr ? L"yes" : L"no", logical_));
     }
 
     std::optional<ProcessFacts> Query(const DWORD pid, const bool want_memory) {
@@ -748,17 +1009,34 @@ private:
         }
         cached->second.generation = generation_;
         facts.path = cached->second.path;
+#ifdef GTG_FEATURE_CKP
+        // A process's parent never changes: read once, while jobs are set.
+        if (!jobs_.empty()) {
+            if (!cached->second.parent) {
+                const double started = QpcMs();
+                cached->second.parent = ParentPid(process).value_or(0);
+                parent_ms_ += QpcMs() - started;
+                ++parent_reads_;
+            }
+            facts.parent = *cached->second.parent;
+        }
+#endif
         if (want_memory) {
             MemoryCountersEx2 ex2 = MemoryCountersRequest();
             if (K32GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&ex2),
                                         sizeof(ex2))) {
                 facts.private_bytes = PrivateBytes(ex2);
+                facts.shareable_bytes = ShareableBytes(ex2);
             } else {
                 PROCESS_MEMORY_COUNTERS_EX ex{};
                 ex.cb = sizeof(ex);
                 if (K32GetProcessMemoryInfo(
                         process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&ex), sizeof(ex))) {
-                    facts.private_bytes = ex.PrivateUsage;
+                    // Read by the same rules, as an older Windows fills it.
+                    MemoryCountersEx2 older = MemoryCountersRequest();
+                    older.base = ex;
+                    facts.private_bytes = PrivateBytes(older);
+                    facts.shareable_bytes = ShareableBytes(older);
                 }
             }
         }
@@ -773,8 +1051,9 @@ private:
         bool memory{};
     };
 
-    // Per process on the NVIDIA adapter: the busiest engine's utilisation
-    // (Task Manager's per-process GPU figure) and dedicated memory in bytes.
+    // Per process on the watched adapter: the busiest engine's utilisation
+    // (Task Manager's per-process GPU figure) and its memory in bytes --
+    // dedicated, plus shared on an adapter without memory of its own.
     Collected CollectGpu(const std::uint64_t now_ms, std::unordered_map<DWORD, double>& busiest,
                          std::unordered_map<DWORD, double>& dedicated) {
         if (pdh_.collect(query_) != ERROR_SUCCESS) return {};
@@ -812,9 +1091,11 @@ private:
                        slot = std::max(slot, value.doubleValue);
                    });
         }
-        expand(memory_, PDH_FMT_LARGE, [&](const DWORD pid, const PDH_FMT_COUNTERVALUE& value) {
+        const auto add_memory = [&](const DWORD pid, const PDH_FMT_COUNTERVALUE& value) {
             dedicated[pid] += static_cast<double>(value.largeValue);
-        });
+        };
+        expand(memory_, PDH_FMT_LARGE, add_memory);
+        if (shared_ != nullptr) expand(shared_, PDH_FMT_LARGE, add_memory);
         return {rates_fresh, true};
     }
 
@@ -833,6 +1114,9 @@ private:
     struct PathEntry {
         std::wstring path;
         std::uint64_t generation{};
+#ifdef GTG_FEATURE_CKP
+        std::optional<std::uint32_t> parent;
+#endif
     };
 
     bool loaded_{};
@@ -841,7 +1125,9 @@ private:
     PDH_HQUERY query_{};
     PDH_HCOUNTER engine_{};
     PDH_HCOUNTER memory_{};
-    std::optional<Adapter> adapter_;
+    // Shared Usage, only on an adapter without memory of its own.
+    PDH_HCOUNTER shared_{};
+    std::optional<GpuAdapter> adapter_;
     std::uint64_t last_collect_ms_{};
     std::vector<std::uint8_t> buffer_;
     std::vector<DWORD> pids_;
@@ -867,6 +1153,19 @@ private:
     std::array<Leader, kRecordCount> leaders_{
         Leader(Dominance::Absolute), Leader(Dominance::ShareOfTotal),
         Leader(Dominance::ShareOfTotal), Leader(Dominance::ShareOfTotal)};
+#ifdef GTG_FEATURE_CKP
+    JobRoots jobs_;
+    // Each job's root as first seen, by job key, and this sweep's pins.
+    std::map<std::wstring, Identity> pins_;
+    std::vector<std::optional<std::uint64_t>> pinned_;
+    // The same rule as the apps', over jobs and the apps outside them.
+    std::array<Leader, kRecordCount> job_leaders_{
+        Leader(Dominance::Absolute), Leader(Dominance::ShareOfTotal),
+        Leader(Dominance::ShareOfTotal), Leader(Dominance::ShareOfTotal)};
+    bool jobs_logged_{};
+    std::size_t parent_reads_{};
+    double parent_ms_{};
+#endif
 };
 
 }  // namespace
@@ -915,6 +1214,17 @@ void Sampler::SetDetails(const bool open) noexcept {
     const bool previous = details_.exchange(open, std::memory_order_acq_rel);
     if (previous != open && wake_ != nullptr) SetEvent(wake_);
 }
+
+#ifdef GTG_FEATURE_CKP
+bool Sampler::SetJobs(JobRoots jobs) noexcept {
+    std::unique_lock lock(jobs_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    if (jobs_ == jobs) return true;
+    jobs_.swap(jobs);
+    ++jobs_generation_;
+    return true;
+}
+#endif
 
 std::optional<Result> Sampler::TryRead() const {
     std::unique_lock lock(published_mutex_, std::try_to_lock);
@@ -1048,6 +1358,9 @@ void Sampler::Run() noexcept {
         // While paused, a change of mask still wakes the thread; the pause
         // holds until this time.
         std::uint64_t paused_until = 0;
+#ifdef GTG_FEATURE_CKP
+        std::uint64_t jobs_seen = 0;
+#endif
         while (true) {
             (void)WaitForSingleObject(wake_, wait);
             if (stop_.load(std::memory_order_acquire)) break;
@@ -1085,6 +1398,16 @@ void Sampler::Run() noexcept {
                 wait = static_cast<DWORD>(paused_until - now);
                 continue;
             }
+#ifdef GTG_FEATURE_CKP
+            {
+                // The UI holds this lock only to move a list in.
+                std::lock_guard lock(jobs_mutex_);
+                if (jobs_generation_ != jobs_seen) {
+                    engine.SetJobs(jobs_);
+                    jobs_seen = jobs_generation_;
+                }
+            }
+#endif
             const double started = QpcMs();
             const double started_cpu = ThreadCpuMs();
             Result result = engine.Sweep(

@@ -42,6 +42,35 @@ std::wstring WaitText(const hosts::WaitFor wait) {
     return {};
 }
 
+// Why "update all" stopped at a host that stayed in one phase too long.
+std::wstring StalledText(const hosts::Phase phase) {
+    std::wstring where;
+    switch (phase) {
+        case hosts::Phase::Checking:
+            where = Text(L"檢查中", L"checking");
+            break;
+        case hosts::Phase::Staging:
+            where = Text(L"準備中", L"preparing");
+            break;
+        case hosts::Phase::Waiting:
+            where = Text(L"等待安全時機", L"waiting for a safe moment");
+            break;
+        case hosts::Phase::HandingOff:
+        case hosts::Phase::Exiting:
+            where = Text(L"更新中", L"updating");
+            break;
+        case hosts::Phase::Settling:
+            where = Text(L"確認中", L"confirming");
+            break;
+        case hosts::Phase::Off:
+        case hosts::Phase::Idle:
+            where = Text(L"閒置", L"idle");
+            break;
+    }
+    return localization::Format(L"那台停在「{}」超過 {} 分鐘", L"it was {} for {} minutes", where,
+                                RolloutStallMs(phase) / 60'000);
+}
+
 }  // namespace
 
 std::wstring VersionCell(const HostView& host) {
@@ -183,7 +212,8 @@ std::wstring ProgressLine(const HostsUpdates& updates, const std::uint64_t selec
             const std::wstring why = rollout.stopped_no_answer ? Text(L"沒有回應", L"no answer")
                                      : rollout.stopped_away
                                          ? Text(L"那台沒有回來", L"it did not come back")
-                                         : AnswerText(rollout.stopped_answer);
+                                     : rollout.stopped_stalled ? StalledText(rollout.stalled_phase)
+                                                               : AnswerText(rollout.stopped_answer);
             return localization::Format(L"全部更新在 {} 停止：{}", L"Update all stopped at {}: {}",
                                         name, why);
         }

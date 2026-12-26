@@ -7,6 +7,7 @@
 
 #include <sddl.h>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +30,12 @@ struct Shared {
     volatile LONG identity_ready;
     volatile LONG no_gpu;
     volatile LONG fresh_start;
+    volatile LONG driver_reset;
+    volatile LONG safe_power;
+    volatile LONG safe_power_w;
+    volatile LONG show_last_event;
+    // The inherited event's value in the child; the same for every child.
+    std::uint64_t driver_reset_event;
     alignas(8) volatile LONG64 heartbeat;
     alignas(8) volatile LONG64 first_sample;
     char uuid[96];
@@ -38,6 +45,7 @@ struct Shared {
 #endif
 };
 Shared* shared_{};  // Attached before starting threads; mapping lives until exit.
+HANDLE driver_reset_event_{};  // The child's own; open until exit.
 
 std::uint64_t AwakeMs() noexcept {
     ULONGLONG ticks{};
@@ -116,7 +124,12 @@ bool AttachChild(const wchar_t* text) noexcept {
         return false;
     }
     shared_ = view;
+    driver_reset_event_ =
+        reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(view->driver_reset_event));
     // No inheritable supervision handles reach any future subprocess.
+    if (driver_reset_event_ && !SetHandleInformation(driver_reset_event_, HANDLE_FLAG_INHERIT, 0)) {
+        driver_reset_event_ = nullptr;  // the flag is still read on every tick
+    }
     return true;
 }
 bool IsChild() noexcept { return shared_ != nullptr; }
@@ -149,6 +162,26 @@ void RequestRecovery() noexcept {
 
 void RequestFreshStart() noexcept {
     if (shared_) InterlockedExchange(&shared_->fresh_start, 1);
+}
+
+HANDLE DriverResetEvent() noexcept {
+    return driver_reset_event_;
+}
+
+bool TakeDriverReset() noexcept {
+    return shared_ && InterlockedExchange(&shared_->driver_reset, 0) != 0;
+}
+
+void ReportSafePower(const SafePower state, const unsigned int watts) noexcept {
+    if (!shared_) return;
+    InterlockedExchange(&shared_->safe_power_w, static_cast<LONG>(watts));
+    InterlockedExchange(&shared_->safe_power, static_cast<LONG>(state));
+}
+
+bool ShowLastDriverEvent() noexcept {
+    if (!shared_) return false;
+    InterlockedExchange(&shared_->show_last_event, 1);
+    return true;
 }
 
 std::string TargetUuid() {
@@ -194,6 +227,8 @@ int RunSupervisor(const std::wstring& executable, int show_command, const Superv
     Handle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit,
         PAGE_READWRITE, 0, sizeof(Shared), nullptr));
     if (!mapping.value) return static_cast<int>(GetLastError());
+    Handle reset_event(CreateEventW(&inherit, FALSE, FALSE, nullptr));
+    if (!reset_event.value) return static_cast<int>(GetLastError());
     View view{static_cast<Shared*>(MapViewOfFile(mapping.value,
         FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(Shared)))};
     if (!view.value) return static_cast<int>(GetLastError());
@@ -212,8 +247,32 @@ int RunSupervisor(const std::wstring& executable, int show_command, const Superv
         LPPROC_THREAD_ATTRIBUTE_LIST value;
         ~AttributesLifetime() { DeleteProcThreadAttributeList(value); }
     } attribute_lifetime{attributes};
-    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            &mapping.value, sizeof(HANDLE), nullptr, nullptr)) return static_cast<int>(GetLastError());
+
+    HANDLE inherited[]{mapping.value, reset_event.value};
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                   sizeof(inherited), nullptr, nullptr))
+        return static_cast<int>(GetLastError());
+
+    // A reset is kept until the reader restores normal power, so a Tray that
+    // replaces one the reset took down is told of it as well.
+    std::atomic<bool> reset_held{false};
+
+    struct ListenerLifetime {
+        DriverEvents* value;
+
+        ~ListenerLifetime() {
+            if (value) value->Stop();
+        }
+    } listener{options.driver_events};
+
+    if (options.driver_events) {
+        options.driver_events->Start([&reset_held, shared = view.value, event = reset_event.value] {
+            InterlockedExchange(&shared->safe_power, static_cast<LONG>(SafePower::Pending));
+            reset_held.store(true);
+            InterlockedExchange(&shared->driver_reset, 1);
+            SetEvent(event);
+        });
+    }
     RecoveryPolicy policy;
     bool recovery = false;
     std::array<char, 96> uuid{};
@@ -227,6 +286,9 @@ int RunSupervisor(const std::wstring& executable, int show_command, const Superv
         view.value->recovery = recovery;
         memcpy(view.value->uuid, uuid.data(), uuid.size());
         view.value->identity_ready = uuid[0] != 0;
+        view.value->driver_reset_event = reinterpret_cast<std::uintptr_t>(reset_event.value);
+        // Only ever set here: one that arrives during these lines stays.
+        if (reset_held.load()) InterlockedExchange(&view.value->driver_reset, 1);
         std::wstring command = std::format(L"\"{}\" --supervised {}", executable,
             reinterpret_cast<std::uintptr_t>(mapping.value));
         STARTUPINFOEXW startup{};
@@ -266,6 +328,17 @@ int RunSupervisor(const std::wstring& executable, int show_command, const Superv
             if (wait == WAIT_OBJECT_0) break;
             if (wait != WAIT_TIMEOUT) return static_cast<int>(GetLastError());
             const auto now = AwakeMs();
+            if (options.driver_events) {
+                const auto safe_power = static_cast<SafePower>(
+                    InterlockedCompareExchange(&view.value->safe_power, 0, 0));
+                if (safe_power == SafePower::Released) reset_held.store(false);
+                options.driver_events->SafePowerChanged(
+                    safe_power, static_cast<unsigned int>(
+                                    InterlockedCompareExchange(&view.value->safe_power_w, 0, 0)));
+                if (InterlockedExchange(&view.value->show_last_event, 0) != 0) {
+                    options.driver_events->ShowLast();
+                }
+            }
             const auto first_sample = InterlockedCompareExchange64(&view.value->first_sample, 0, 0);
             if (first_sample && !first_sample_logged) {
                 logging::Info(std::format(L"SUPERVISOR child pid={} first valid sample outage_ms={}",
@@ -319,6 +392,8 @@ int RunSupervisor(const std::wstring& executable, int show_command, const Superv
         logging::Warning(std::format(L"SUPERVISOR child pid={} exited code=0x{:08X} user_exit={}",
             process.dwProcessId, exit_code, clean));
         if (clean) return static_cast<int>(exit_code);
+        // Nobody holds the limit now; the next Tray says when it does.
+        if (options.driver_events) options.driver_events->SafePowerChanged(SafePower::Pending, 0);
         const bool pinned = InterlockedCompareExchange(&view.value->identity_ready, 0, 0) != 0;
         if (pinned) memcpy(uuid.data(), view.value->uuid, uuid.size());
         uuid.back() = 0;

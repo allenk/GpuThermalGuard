@@ -8,16 +8,24 @@
 #include "fps/dxgi_observer.hpp"
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::cerr << "usage: gtg_fps_observer_smoke <pid> <seconds>\n";
+    if (argc != 3 && argc != 4) {
+        std::cerr << "usage: gtg_fps_observer_smoke <pid> <seconds> [delay seconds]\n";
         return 2;
     }
     const auto pid = static_cast<std::uint32_t>(std::strtoul(argv[1], nullptr, 10));
     const auto seconds = static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10));
+    const auto delay = argc == 4 ? static_cast<unsigned>(std::strtoul(argv[3], nullptr, 10)) : 0U;
     const auto identity = gtg::fps::ProcessIdentity(pid);
-    if (!identity || seconds == 0 || seconds > 30) {
+    if (!identity || seconds == 0 || seconds > 30 || delay > 30) {
         std::cerr << "target identity unavailable or duration out of range\n";
         return 2;
+    }
+    // The observer prefers the target's foreground window when two of its
+    // windows present at comparable rates, and reads the foreground window when
+    // it starts. The delay is the time to bring the target to the front.
+    if (delay != 0) {
+        std::cerr << "bring the target's window to the front; starting in " << delay << " s\n";
+        Sleep(delay * 1000);
     }
     gtg::fps::DxgiObserver observer;
     observer.SetTarget(identity);

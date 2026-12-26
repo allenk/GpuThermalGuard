@@ -109,6 +109,10 @@ struct BarSlot {
 // reference -- and a drop is dramatic: the bar moves three times the
 // deviation. The median rather than the mean, so a drop does not drag its own
 // reference down with it.
+//
+// The bar only shows; it never warns (owner, 2026-12-19: the warning meant
+// little). An unsteady game is not something to attend to, so FPS is never
+// raised, here or in the state sent to paired hosts.
 inline constexpr std::uint64_t kFpsWindowMs = 20'000;
 // The history records at 2 Hz; a newest reading older than this is not now.
 inline constexpr std::uint64_t kFpsFreshMs = 1'500;
@@ -116,19 +120,6 @@ inline constexpr std::uint64_t kFpsFreshMs = 1'500;
 inline constexpr std::size_t kFpsMinimumSamples = 4;
 inline constexpr double kFpsReferenceLevel = 2.0 / 3.0;
 inline constexpr double kFpsGain = 3.0;
-inline constexpr double kFpsWarnDeviation = 0.10;
-inline constexpr double kFpsAlarmDeviation = 0.25;
-
-// Either direction counts: stability is the question, and a rate that leaps
-// is as unsteady as one that falls.
-enum class Severity { Steady, Warn, Alarm };
-
-[[nodiscard]] constexpr Severity FpsSeverity(const double deviation) noexcept {
-    const double size = deviation < 0.0 ? -deviation : deviation;
-    if (size >= kFpsAlarmDeviation) return Severity::Alarm;
-    if (size >= kFpsWarnDeviation) return Severity::Warn;
-    return Severity::Steady;
-}
 
 [[nodiscard]] constexpr double FpsLevel(const double deviation) noexcept {
     return Level(kFpsReferenceLevel * (1.0 + kFpsGain * deviation), 0.0, 1.0);
@@ -139,7 +130,6 @@ struct FpsStability {
     double reference{};
     double deviation{};   // current / reference - 1
     double level{};       // 0 to 1
-    Severity severity{Severity::Steady};
 };
 
 // The newest reading against the median of the readings before it from the
@@ -176,7 +166,6 @@ struct FpsStability {
     }
     result.deviation = result.reference > 0.0 ? result.current / result.reference - 1.0 : 0.0;
     result.level = FpsLevel(result.deviation);
-    result.severity = FpsSeverity(result.deviation);
     return result;
 }
 
@@ -210,7 +199,6 @@ struct BarState {
     std::optional<double> level;   // nothing: the track stays empty, never zero
     std::optional<double> tick;
     bool raised{};
-    bool alarm{};   // FPS far from steady: drawn white
 };
 
 [[nodiscard]] inline BarState DescribeBar(const compact::Metric metric, const BarInputs& in) {
@@ -264,8 +252,6 @@ struct BarState {
             if (in.fps) {
                 bar.level = in.fps->level;
                 bar.tick = kFpsReferenceLevel;
-                bar.raised = in.fps->severity != Severity::Steady;
-                bar.alarm = in.fps->severity == Severity::Alarm;
             }
             break;
         case compact::Metric::Hosts:

@@ -60,6 +60,22 @@ bool OpenUserSettingsForWrite(HKEY& key, std::wstring& error) {
     return false;
 }
 
+// A record number of the Windows event log.
+std::optional<std::uint64_t> LoadRecord(const wchar_t* name) noexcept {
+    std::uint64_t record = 0;
+    DWORD size = sizeof(record);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kRegistryPath, name, RRF_RT_REG_QWORD, nullptr, &record,
+                     &size) != ERROR_SUCCESS) {
+        return std::nullopt;
+    }
+    return record;
+}
+
+bool SaveRecord(const wchar_t* name, const std::uint64_t record) noexcept {
+    return RegSetKeyValueW(HKEY_LOCAL_MACHINE, kRegistryPath, name, REG_QWORD, &record,
+                           sizeof(record)) == ERROR_SUCCESS;
+}
+
 }  // namespace
 
 LoadResult Load() {
@@ -157,6 +173,61 @@ bool SaveSafeLatch(const bool latched, std::wstring& error) {
     error = localization::Format(L"無法保存安全鎖定狀態（Win32 {}）",
                                  L"Unable to save safe-latch state (Win32 {})", write);
     return false;
+}
+
+bool LoadDriverResetLatch() noexcept {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegistryPath, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+    int value = 0;
+    const bool latched = ReadDword(key, L"DriverResetLatch", value) && value != 0;
+    RegCloseKey(key);
+    return latched;
+}
+
+bool SaveDriverResetLatch(const bool latched, std::wstring& error) {
+    HKEY key = nullptr;
+    const LSTATUS create = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kRegistryPath, 0, nullptr, 0,
+                                           KEY_WRITE, nullptr, &key, nullptr);
+    if (create != ERROR_SUCCESS) {
+        error = localization::Format(L"無法保存驅動重置狀態（Win32 {}）",
+                                     L"Unable to save driver-reset state (Win32 {})", create);
+        return false;
+    }
+    const bool saved = WriteDword(key, L"DriverResetLatch", latched ? 1 : 0, error);
+    RegCloseKey(key);
+    return saved;
+}
+
+std::optional<std::uint64_t> LoadDriverEventMark() noexcept {
+    return LoadRecord(L"DriverEventMark");
+}
+
+bool SaveDriverEventMark(const std::uint64_t record) noexcept {
+    return SaveRecord(L"DriverEventMark", record);
+}
+
+std::optional<std::uint64_t> LoadDriverEventReviewed() noexcept {
+    return LoadRecord(L"DriverEventReviewed");
+}
+
+bool SaveDriverEventReviewed(const std::uint64_t record) noexcept {
+    return SaveRecord(L"DriverEventReviewed", record);
+}
+
+std::wstring LoadDriverEventProgram() {
+    wchar_t text[320]{};
+    DWORD size = sizeof(text);
+    return RegGetValueW(HKEY_LOCAL_MACHINE, kRegistryPath, L"DriverEventProgram", RRF_RT_REG_SZ,
+                        nullptr, text, &size) == ERROR_SUCCESS
+               ? text
+               : L"";
+}
+
+bool SaveDriverEventProgram(const std::wstring& text) noexcept {
+    return RegSetKeyValueW(HKEY_LOCAL_MACHINE, kRegistryPath, L"DriverEventProgram", REG_SZ,
+                           text.c_str(), static_cast<DWORD>((text.size() + 1) * sizeof(wchar_t))) ==
+           ERROR_SUCCESS;
 }
 
 unsigned int LoadTriggerCount() noexcept {
@@ -312,6 +383,10 @@ OsdPreference LoadOsdPreference() noexcept {
     // the number across.
     int scale = 0;
     result.scale_percent = ReadDword(key, L"OsdScalePercent", scale) ? scale : 0;
+    int opacity = kOsdBackgroundOpacityDefault;
+    result.background_opacity = SanitizeOsdBackgroundOpacity(
+        ReadDword(key, L"OsdBackgroundOpacity", opacity) ? opacity
+                                                        : kOsdBackgroundOpacityDefault);
     RegCloseKey(key);
     return result;
 }
@@ -356,6 +431,15 @@ bool SaveOsdScale(const int scale_percent, std::wstring& error) {
         scale_percent >= kMinOsdScalePercent && scale_percent <= kMaxOsdScalePercent
             ? scale_percent : 0,
         error);
+    RegCloseKey(key);
+    return success;
+}
+
+bool SaveOsdBackgroundOpacity(const int percent, std::wstring& error) {
+    HKEY key = nullptr;
+    if (!OpenUserSettingsForWrite(key, error)) return false;
+    const bool success = WriteDword(key, L"OsdBackgroundOpacity",
+                                    SanitizeOsdBackgroundOpacity(percent), error);
     RegCloseKey(key);
     return success;
 }
@@ -987,6 +1071,76 @@ bool SaveHostsOrder(const std::vector<std::uint64_t>& order, std::wstring& error
         ++position;
     }
     return true;
+}
+
+// Agent access: HKLM\SOFTWARE\GpuThermalGuard\Agent.
+namespace {
+
+constexpr wchar_t kAgentPath[] = L"SOFTWARE\\GpuThermalGuard\\Agent";
+
+constexpr int kAgentRead = 1 << 0;
+constexpr int kAgentTune = 1 << 1;
+constexpr int kAgentProtect = 1 << 2;
+constexpr int kAgentRelease = 1 << 3;
+
+int AgentBits(const AgentPreference& preference) noexcept {
+    return (preference.read ? kAgentRead : 0) | (preference.tune ? kAgentTune : 0) |
+           (preference.protect ? kAgentProtect : 0) | (preference.release ? kAgentRelease : 0);
+}
+
+}  // namespace
+
+AgentPreference LoadAgentPreference() noexcept {
+    AgentPreference preference;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kAgentPath, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        return preference;
+    }
+    int allowed = 0;
+    (void)ReadDword(key, L"Allowed", allowed);
+    const bool ranged = ReadDword(key, L"MinimumWatts", preference.minimum_w) &&
+                        ReadDword(key, L"MaximumWatts", preference.maximum_w) &&
+                        IsValidAgentRange(preference.minimum_w, preference.maximum_w);
+    RegCloseKey(key);
+
+    if (!ranged) preference.minimum_w = preference.maximum_w = 0;
+    preference.read = (allowed & kAgentRead) != 0;
+    preference.tune = ranged && (allowed & kAgentTune) != 0;
+    preference.protect = (allowed & kAgentProtect) != 0;
+    preference.release = (allowed & kAgentRelease) != 0;
+    return preference;
+}
+
+bool SaveAgentPreference(const AgentPreference& preference, std::wstring& error) {
+    const bool ranged = IsValidAgentRange(preference.minimum_w, preference.maximum_w);
+    if (preference.tune && !ranged) {
+        error = std::wstring(localization::Select(L"拒絕保存無效設定。",
+                                                  L"Invalid settings were not saved."));
+        return false;
+    }
+
+    const AgentPreference stored = LoadAgentPreference();
+    HKEY key = nullptr;
+    const LSTATUS create = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kAgentPath, 0, nullptr, 0, KEY_WRITE,
+                                           nullptr, &key, nullptr);
+    if (create != ERROR_SUCCESS) {
+        error = localization::Format(L"無法開啟 HKLM 設定（Win32 {}）",
+                                     L"Unable to open HKLM settings (Win32 {})", create);
+        return false;
+    }
+    // What is taken away goes first and what is given comes last, with the
+    // range in between: stopped anywhere, nothing extra is allowed, and no old
+    // permission meets a wider range it was not given for.
+    const int after = AgentBits(preference);
+    const bool same_range =
+        stored.minimum_w == preference.minimum_w && stored.maximum_w == preference.maximum_w;
+    const int meanwhile = AgentBits(stored) & after & ~(same_range ? 0 : kAgentTune);
+    const bool saved = WriteDword(key, L"Allowed", meanwhile, error) &&
+                       WriteDword(key, L"MinimumWatts", ranged ? preference.minimum_w : 0, error) &&
+                       WriteDword(key, L"MaximumWatts", ranged ? preference.maximum_w : 0, error) &&
+                       WriteDword(key, L"Allowed", after, error);
+    RegCloseKey(key);
+    return saved;
 }
 
 }  // namespace gtg::settings

@@ -45,4 +45,34 @@ inline constexpr SIZE_T kUnwrittenPrivateWorkingSet = ~SIZE_T{0};
     return std::nullopt;
 }
 
+// The part of a process's working set that is not its private memory: the
+// images it runs and the files it maps. A model a server maps rather than
+// reads sits here whole -- 107 GB against a private working set of 0.15 GB,
+// measured 2026-12-16. Where the commit charge stands in for the private
+// working set, the part comes out smaller, never larger.
+[[nodiscard]] inline std::uint64_t ShareableBytes(const MemoryCountersEx2& counters) noexcept {
+    const auto own = PrivateBytes(counters);
+    if (!own) return 0;
+    const std::uint64_t working = counters.base.WorkingSetSize;
+    return working > *own ? working - *own : 0;
+}
+
+// An app's memory: every process's private memory, and the shareable part of
+// the one process holding the most. An app's processes map mostly the same
+// images, so adding their shareable parts would count one DLL once for each
+// process; a file only one of them maps is still counted whole.
+class AppMemory {
+public:
+    void Add(const std::uint64_t private_bytes, const std::uint64_t shareable_bytes) noexcept {
+        private_ += private_bytes;
+        if (shareable_bytes > shareable_) shareable_ = shareable_bytes;
+    }
+
+    [[nodiscard]] std::uint64_t Bytes() const noexcept { return private_ + shareable_; }
+
+private:
+    std::uint64_t private_{};
+    std::uint64_t shareable_{};
+};
+
 }  // namespace gtg::topapp

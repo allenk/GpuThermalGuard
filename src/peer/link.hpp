@@ -49,6 +49,15 @@ inline constexpr std::uint64_t kJoinTimeoutMs = 10'000;
 // once whichever copy arrives.
 inline constexpr int kTriggerRounds = 5;
 #endif
+#ifdef GTG_FEATURE_CKP
+// Once this machine names no job, the empty work goes out with this many more
+// state rounds, so a receiver drops the line at once rather than when it is
+// too old.
+inline constexpr int kWorkQuietRounds = 3;
+// The work last published is sent only while it is this fresh: a UI that
+// stopped publishing names nothing.
+inline constexpr std::uint64_t kWorkFreshMs = 3'000;
+#endif
 
 // A paired host as the link keeps it, and as it is stored.
 struct Pair {
@@ -104,6 +113,11 @@ struct HostRow {
     std::optional<update::hosts::StatusBody> update_status;
     std::optional<update::hosts::TriggerBody> update_trigger;
     std::uint64_t update_trigger_ms{};
+#endif
+#ifdef GTG_FEATURE_CKP
+    // The host's last work, authenticated and checked, and when it arrived.
+    std::optional<HostWork> work;
+    std::uint64_t work_ms{};
 #endif
 };
 
@@ -210,6 +224,12 @@ public:
     // state rounds.
     void Trigger(std::uint64_t peer, const update::hosts::TriggerBody& trigger);
 #endif
+#ifdef GTG_FEATURE_CKP
+    // The jobs that load this machine, sent after its state from now on,
+    // through the same kind of mailbox; empty when none does. `now_ms` is
+    // GetTickCount64 at publishing: work older than kWorkFreshMs is not sent.
+    void PublishWork(const HostWork& work, std::uint64_t now_ms);
+#endif
 
 private:
     struct State;
@@ -230,6 +250,10 @@ private:
     std::optional<HostState> mailbox_;
 #ifdef GTG_FEATURE_UPDATE
     std::optional<update::hosts::StatusBody> update_mailbox_;
+#endif
+#ifdef GTG_FEATURE_CKP
+    std::optional<HostWork> work_mailbox_;
+    std::uint64_t work_mailbox_ms_{};
 #endif
 
     mutable std::mutex table_mutex_;

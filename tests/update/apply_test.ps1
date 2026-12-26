@@ -1,18 +1,28 @@
 # The update script end to end, against stand-ins: the real supervisor code,
 # the real hand-off and the script as compiled into the stand-in. Nothing here
 # starts GTG; every process it starts lives under the sandbox, with its own
-# supervisor singleton and update mutex. Run without elevation by ctest; from
-# an elevated shell every start must show elevated=1.
+# supervisor singleton and update mutex, named after this run so that several
+# can go on side by side. Run without elevation by ctest; from an elevated shell
+# every start must show elevated=1.
 param(
     [Parameter(Mandatory = $true)][string]$Standin,
     [Parameter(Mandatory = $true)][string]$Overlay,
+    # gtg-mcp.exe, for the scenarios in which an agent's client runs it.
+    [string]$Tool,
     [string]$Sandbox = (Join-Path ([IO.Path]::GetTempPath()) "gtg-update-apply-$PID"),
-    [string[]]$Only
+    # Names of scenarios, separated by commas.
+    [string]$Only,
+    # "2/3" runs the second, fifth, eighth... of the scenarios.
+    [string]$Part = '1/1'
 )
 $ErrorActionPreference = 'Stop'
 
-$mutexName = 'Local\GtgUpdateStandin.Update'
+$wanted = @($Only -split ',' | Where-Object { $_ })
+$which, $parts = $Part -split '/' | ForEach-Object { [int]$_ }
+$script:scenarios = 0
+$mutexName = "Local\GtgUpdateStandin.Update.$PID"
 $env:GTG_STANDIN_MUTEX = $mutexName
+$env:GTG_STANDIN_SINGLETON = "Local\GtgUpdateStandin.Supervisor.$PID"
 $env:GTG_STANDIN_WAIT_MS = '8000'
 $env:GTG_STANDIN_READY_MS = '8000'
 
@@ -23,6 +33,7 @@ function Copy-Variant([string]$source, [string]$target, [string]$name) {
 }
 
 function Get-Marker([string]$file) {
+    if (-not (Test-Path -LiteralPath $file)) { return 'missing' }
     $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file))
     $at = $text.LastIndexOf('LABBUILD:')
     if ($at -lt 0) { return 'unmarked' }
@@ -103,8 +114,12 @@ function Check([string]$scenario, [string]$what, [bool]$ok, [string]$detail) {
 
 function Invoke-Scenario {
     param([string]$Name, [string]$Build, [string]$Flags, [scriptblock]$Prepare,
-          [string]$Outcome, [string]$Running, [scriptblock]$Extra, [string]$Base = 'base')
-    if ($Only -and $Only -notcontains $Name) { return }
+          [string]$Outcome, [string]$Running, [scriptblock]$Extra, [string]$Base = 'base',
+          # Programs of the install that an update leaves alone.
+          [int]$Others = 0)
+    if ($wanted -and $wanted -notcontains $Name) { return }
+    $script:scenarios++
+    if (($script:scenarios - $which) % $parts) { return }
     Stop-Sandbox
     $dir = New-Install $Name $Base
     $oldPid = Start-Install $dir $Base
@@ -137,10 +152,54 @@ function Invoke-Scenario {
     $dll = Get-Marker (Join-Path $dir 'gtg_overlay.dll')
     Check $Name "files = $Running" ($exe -eq $Running -and $dll -eq $Running) "app.exe=$exe gtg_overlay.dll=$dll"
     $count = (Get-Under $dir).Count
-    Check $Name 'one supervisor + one tray' ($count -eq 2) "$count processes under the install"
+    Check $Name 'one supervisor + one tray' ($count -eq 2 + $Others) "$count processes under the install"
     $elevation = ([regex]::Matches((Get-Log $dir), 'elevated=(\d)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique) -join ','
     Check $Name 'elevation seen' $true "elevated=$elevation"
     if ($Extra) { & $Extra $dir $oldPid }
+}
+
+# gtg-mcp.exe as an agent's client runs it: from the install, with pipes.
+function Start-Tool([string]$dir) {
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $dir 'gtg-mcp.exe'
+    $start.WorkingDirectory = $Sandbox
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $script:agentTool = [Diagnostics.Process]::Start($start)
+}
+
+# Whether it answers. A ping asks nothing of any GTG. It goes on a line of its
+# own: at a UTF-8 console .NET puts a byte order mark in front of the first one,
+# which the tool rightly complains about.
+function Test-Tool([int]$id) {
+    if ($script:agentTool.HasExited) { return $false }
+    $script:agentTool.StandardInput.Write("`n{`"jsonrpc`":`"2.0`",`"id`":$id,`"method`":`"ping`"}`n")
+    $script:agentTool.StandardInput.Flush()
+    for ($i = 0; $i -lt 3; $i++) {
+        $line = $script:agentTool.StandardOutput.ReadLineAsync()
+        if (-not $line.Wait(5000)) { return $false }
+        if ($line.Result -match "`"id`":$id,`"result`"") { return $true }
+    }
+    return $false
+}
+
+function Stop-Tool {
+    $script:agentTool.StandardInput.Close()
+    [void]$script:agentTool.WaitForExit(5000)
+}
+
+# Left by updates before, and three files that only look like it.
+$leftovers = 'gtg-mcp.exe.old-1', 'gtg-mcp.exe.bad-638000000000000000', 'gtg_overlay.dll.bad-1'
+$foreign = 'gtg-mcp.exe.old-notes', 'gtg-mcp.exe.older', 'my-gtg-mcp.exe.old'
+$withTool = {
+    param($dir)
+    Copy-Variant $Tool (Join-Path $dir 'gtg-mcp.exe') 'base'
+    Copy-Variant $Tool (Join-Path $dir '_gtg_update\staged\TEST\gtg-mcp.exe') 'next'
+    foreach ($name in $leftovers + $foreign) { [IO.File]::WriteAllText((Join-Path $dir $name), 'x') }
+    Start-Tool $dir
+    if (-not (Test-Tool 1)) { throw 'gtg-mcp.exe does not answer' }
 }
 
 New-Item -ItemType Directory -Path $Sandbox -Force | Out-Null
@@ -221,6 +280,49 @@ try {
         $script:held.ReleaseMutex()
         $script:held.Dispose()
     }
+
+    # An agent's client keeps the tool it started: an update goes around it, and
+    # the one after that clears up.
+    if ($Tool) {
+        Invoke-Scenario -Name 'tool' -Build 'next' -Flags 'go' -Outcome 'updated' -Running 'next' `
+            -Others 1 -Prepare $withTool -Extra {
+            param($dir)
+            Check 'tool' 'the running tool still answers' (Test-Tool 2) ''
+            $marker = Get-Marker (Join-Path $dir 'gtg-mcp.exe')
+            Check 'tool' 'the new one is in its place' ($marker -eq 'next') $marker
+            $old = Join-Path $dir 'gtg-mcp.exe.old'
+            Check 'tool' 'the old one is kept while it runs' (Test-Path -LiteralPath $old) ''
+            $left = @($leftovers | Where-Object { Test-Path -LiteralPath (Join-Path $dir $_) }) -join ','
+            Check 'tool' 'what earlier updates left is gone' (-not $left) $left
+            $there = @($foreign | Where-Object { Test-Path -LiteralPath (Join-Path $dir $_) }).Count
+            Check 'tool' 'files that only look like it stay' ($there -eq $foreign.Count) "$there of $($foreign.Count)"
+            Stop-Tool
+
+            $staged = Join-Path $dir '_gtg_update\staged\TEST'
+            Copy-Variant $Standin (Join-Path $staged 'app.exe') 'third'
+            Copy-Variant $Overlay (Join-Path $staged 'gtg_overlay.dll') 'third'
+            Copy-Variant $Tool (Join-Path $staged 'gtg-mcp.exe') 'third'
+            $outcomeFile = Join-Path $dir '_gtg_update\outcome.json'
+            Remove-Item -LiteralPath $outcomeFile
+            Send-Request $dir 'go'
+            [void](Wait-Until { Test-Path -LiteralPath $outcomeFile } 60000)
+            $marker = Get-Marker (Join-Path $dir 'gtg-mcp.exe')
+            Check 'tool' 'updated once more' ($marker -eq 'third') $marker
+            $left = @((Get-ChildItem -LiteralPath $dir).Name -like '*.old') -join ','
+            Check 'tool' 'and the closed one is gone' ($left -eq 'my-gtg-mcp.exe.old') $left
+        }
+
+        Invoke-Scenario -Name 'tool-crash' -Build 'crash' -Flags 'go' -Outcome 'rolled_back' -Running 'base' `
+            -Others 1 -Prepare $withTool -Extra {
+            param($dir)
+            Check 'tool-crash' 'the running tool still answers' (Test-Tool 2) ''
+            $marker = Get-Marker (Join-Path $dir 'gtg-mcp.exe')
+            Check 'tool-crash' 'and is back in its place' ($marker -eq 'base') $marker
+            $left = @($leftovers | Where-Object { Test-Path -LiteralPath (Join-Path $dir $_) }).Count
+            Check 'tool-crash' 'nothing is cleared up after a failure' ($left -eq $leftovers.Count) "$left of $($leftovers.Count)"
+            Stop-Tool
+        }
+    }
 } finally {
     Stop-Sandbox
 }
@@ -229,4 +331,4 @@ $results | Format-Table -AutoSize -Wrap | Out-String -Width 220
 $failed = @($results | Where-Object { -not $_.Ok })
 "{0} checks, {1} failed" -f $results.Count, $failed.Count
 if ($failed.Count -eq 0) { Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue }
-if ($failed.Count) { exit 1 }
+if ($failed.Count -or -not $results.Count) { exit 1 }

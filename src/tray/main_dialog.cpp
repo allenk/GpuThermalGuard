@@ -26,6 +26,11 @@
 #ifdef GTG_FEATURE_OVERLAY
 #include "../../overlay/integration/runtime.hpp"
 #endif
+#ifdef GTG_FEATURE_MCP
+#include "agent/guide.hpp"
+#include "tray/agent_dialog.hpp"
+#include "tray/agent_guide.hpp"
+#endif
 #ifdef GTG_FEATURE_UPDATE
 #include "update/hosts_trigger.hpp"
 #include "update/tray_badge.hpp"
@@ -170,6 +175,7 @@ bool RestoreOsdWindowPosition(HWND notification_window,
     overlay.RestoreTiny(preference.tiny);
     overlay.RestoreCardView(preference.card);
     overlay.SetScalePercent(preference.scale_percent);
+    overlay.SetBackgroundOpacity(preference.background_opacity);
     const auto positions = placement::FromStored(
         preference.has_position ? std::optional<POINT>{POINT{preference.x, preference.y}}
                                 : std::nullopt,
@@ -624,6 +630,7 @@ LRESULT MainDialog::OnInitDialog(UINT, WPARAM, LPARAM, BOOL&) {
     const auto loaded_settings = settings::Load();
     config_ = loaded_settings.config;
     first_run_ = !loaded_settings.loaded;
+    settled_ = loaded_settings.loaded;
     if (first_run_) {
         // Start with no headroom, before the card has even been read. The
         // built-in constants cannot be right on an unknown card -- 350 W is
@@ -667,7 +674,8 @@ LRESULT MainDialog::OnInitDialog(UINT, WPARAM, LPARAM, BOOL&) {
     if (tooltip_ != nullptr) {
         SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, 360);
         for (const int id : {IDC_OVERLAY_ENABLED, IDC_OVERLAY_HOTKEY, IDC_OVERLAY_AUTO_SDR,
-                             IDC_OVERLAY_HIDES_OSD, IDC_SHOW_TOP_APP, IDC_OSD_CARD}) {
+                             IDC_OVERLAY_HIDES_OSD, IDC_SHOW_TOP_APP, IDC_OSD_CARD,
+                             IDC_OSD_OPACITY}) {
             TTTOOLINFOW tool{sizeof(tool)};
             tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
             tool.hwnd = m_hWnd;
@@ -677,6 +685,12 @@ LRESULT MainDialog::OnInitDialog(UINT, WPARAM, LPARAM, BOOL&) {
         }
     }
     ApplyUiTheme();
+    // Asked before the OSD is placed: without an NVIDIA GPU the GPU's records
+    // are not placed, which decides the dashboard's width as the switches
+    // below do.
+    nvml_ready_ = nvml_.Initialize();
+    gpu_absent_ = !nvml_ready_ && protection::NoGpuHere(nvml_);
+    if (!nvml_ready_ && !gpu_absent_) supervision::RequestRecovery();
     // Everything that decides the dashboard's width is in place before the
     // saved position is applied. Restored with the default single row first,
     // a saved single column docked on a right edge was clamped left to fit a
@@ -690,11 +704,13 @@ LRESULT MainDialog::OnInitDialog(UINT, WPARAM, LPARAM, BOOL&) {
     osd_overlay_.SetFpsEnabled(settings::LoadFpsEnabled());
     osd_overlay_.SetNetEnabled(settings::LoadNetEnabled());
     osd_overlay_.SetRamEnabled(settings::LoadRamEnabled());
+    if (gpu_absent_) StartWindowsGpu();
     osd_overlay_.SetCompactLayout(compact::SanitizeLayout(saved_compact_layout_));
     settings::OsdPreference osd_preference;
     osd_ready_ = RestoreOsdWindowPosition(
         m_hWnd, &telemetry_history_, osd_overlay_, osd_preference);
     RefreshOsdScaleChoices();
+    RefreshOsdOpacityChoices();
     CheckDlgButton(IDC_OSD_CARD, osd_overlay_.CardView() ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(IDC_OSD_ENABLED,
                    osd_ready_ && osd_preference.enabled ? BST_CHECKED : BST_UNCHECKED);
@@ -745,9 +761,6 @@ LRESULT MainDialog::OnInitDialog(UINT, WPARAM, LPARAM, BOOL&) {
     }
     taskbar_created_message_ = RegisterWindowMessageW(L"TaskbarCreated");
     activate_message_ = RegisterWindowMessageW(L"GpuThermalGuard.Activate.v1");
-    nvml_ready_ = nvml_.Initialize();
-    gpu_absent_ = !nvml_ready_ && protection::NoGpuHere(nvml_);
-    if (!nvml_ready_ && !gpu_absent_) supervision::RequestRecovery();
     logging::Info(
         nvml_ready_
             ? std::format(L"NVML initialized; driver={}", Utf8ToWide(nvml_.driver_version()))
@@ -760,7 +773,8 @@ LRESULT MainDialog::OnInitDialog(UINT, WPARAM, LPARAM, BOOL&) {
         HandleServiceResponse(startup_service);
     } else {
         last_worker_start_attempt_ms_ = GetTickCount64();
-        if (local_protection_.Start(config_, settings::LoadSafeLatch())) {
+        if (local_protection_.Start(
+                config_, {settings::LoadSafeLatch(), settings::LoadDriverResetLatch()})) {
             logging::Info(L"dedicated local protection worker started; cadence=200 ms");
         } else {
             logging::Error(L"unable to start dedicated local protection worker");
@@ -803,6 +817,10 @@ LRESULT MainDialog::OnInitDialog(UINT, WPARAM, LPARAM, BOOL&) {
     }
 #ifdef GTG_FEATURE_UPDATE
     StartUpdates();
+#endif
+#ifdef GTG_FEATURE_MCP
+    AllowAgents(settings::LoadAgentPreference());
+    KeepAgentGuide(AgentVersion());
 #endif
     SetTimer(kRefreshTimer, kRefreshIntervalMs);
     PostMessageW(kInitializeTrayMessage);
@@ -894,14 +912,27 @@ LRESULT MainDialog::OnTimer(UINT, WPARAM id, LPARAM, BOOL&) {
             }
         }
         // After every record's reading for this tick is in.
+#ifdef GTG_FEATURE_CKP
+        TickCkp();
+#endif
         UpdateTopApps(now);
-        UpdateTopAppDetails();
+        UpdateTopAppDetails(now);
+#ifdef GTG_FEATURE_CKP
+        PublishCkp(now);
+#endif
         hosts_.Tick(now, [&] { return LocalHostState(now); });
         UpdateHostsRecord(now);
         PersistCompactArrangement();
 #ifdef GTG_FEATURE_UPDATE
         TickHostsUpdates(now);
         updates_.Tick(now, UpdateSafeInputs(now));
+#endif
+#ifdef GTG_FEATURE_MCP
+        // After everything it answers from is this tick's, and after the
+        // updater: an update that waited for a trial goes before the next one.
+        agent_.Tick(now);
+#endif
+#ifdef GTG_FEATURE_UPDATE
         // The protection state may not change for hours; the badge follows
         // the updater.
         if (tray_added_ && current_tray_icon_id_ != 0 && updates_.BadgeLine() != tray_badge_line_) {
@@ -931,6 +962,9 @@ LRESULT MainDialog::OnClose(UINT, WPARAM, LPARAM, BOOL&) {
 
 LRESULT MainDialog::OnDestroy(UINT, WPARAM, LPARAM, BOOL&) {
     KillTimer(kRefreshTimer);
+#ifdef GTG_FEATURE_MCP
+    agent_.Stop();
+#endif
 #ifdef GTG_FEATURE_UPDATE
     // At most 2 s, even with a read of a stalled share in flight.
     updates_.Shutdown();
@@ -941,6 +975,10 @@ LRESULT MainDialog::OnDestroy(UINT, WPARAM, LPARAM, BOOL&) {
     hosts_.StopLog();
     // Bounded by one sweep.
     top_app_sampler_.Stop();
+#ifdef GTG_FEATURE_CKP
+    // A read in progress is abandoned at its next wait.
+    ckp_watcher_.Stop();
+#endif
     // A joinable std::thread member would call std::terminate at destruction.
     // The call it runs is finite, so this join is too.
     if (deep_clean_worker_.joinable()) deep_clean_worker_.join();
@@ -1133,6 +1171,14 @@ LRESULT CALLBACK MainDialog::ReadingColorSubclass(HWND window, const UINT messag
             dialog->tooltip_text_ = localization::Select(
                 L"展開的 OSD 以卡片顯示：每個項目一張卡，兩欄排列，數值、最高值、門檻與曲線都和一般展開畫面相同。",
                 L"Show the expanded OSD as cards, two across: each record's reading, maximum, thresholds and curve, as in the usual expanded view.");
+            info->lpszText = dialog->tooltip_text_.data();
+            return 0;
+        }
+        if (info->hdr.idFrom ==
+            reinterpret_cast<UINT_PTR>(dialog->GetDlgItem(IDC_OSD_OPACITY).m_hWnd)) {
+            dialog->tooltip_text_ = localization::Select(
+                L"OSD 背景的不透明度：100% 完全不透明，後面的畫面不會透出來；95% 與 90% 只透一點，適合後面是白色畫面的時候；85% 是原本的樣子；0% 沒有背景。文字、曲線與警示不受影響；遊戲內的 OSD 也一樣。",
+                L"How opaque the OSD's background is: 100% is solid, so nothing behind it shows through; 95% and 90% let a little through, for white pages and scenes; 85% is how it has always looked; 0% has none. Text, curves and alerts are unchanged, in game as well.");
             info->lpszText = dialog->tooltip_text_.data();
             return 0;
         }
@@ -1369,47 +1415,39 @@ LRESULT MainDialog::OnValidateSettings(WORD, WORD, HWND, BOOL&) {
                     localization::Select(L"設定錯誤", L"Invalid Settings").data(), MB_OK | MB_ICONWARNING);
         return 0;
     }
-    if (const auto error = ValidateConfig(candidate); error.has_value()) {
-        MessageBoxW(Utf8ToWide(*error).c_str(), localization::Select(L"設定錯誤", L"Invalid Settings").data(), MB_OK | MB_ICONWARNING);
-        return 0;
-    }
-    if (minimum_power_limit_mw_ && maximum_power_limit_mw_) {
-        const auto normal_mw = static_cast<unsigned int>(candidate.normal_power_w) * 1000U;
-        const auto safe_mw = static_cast<unsigned int>(candidate.safe_power_w) * 1000U;
-        if (normal_mw < *minimum_power_limit_mw_ || normal_mw > *maximum_power_limit_mw_ ||
-            safe_mw < *minimum_power_limit_mw_ || safe_mw > *maximum_power_limit_mw_) {
-            MessageBoxW(localization::Format(L"功率必須落在此 GPU 的 {:.0f}–{:.0f} W 範圍內。",
-                                              L"Power must be within this GPU's {:.0f}–{:.0f} W range.",
-                *minimum_power_limit_mw_ / 1000.0, *maximum_power_limit_mw_ / 1000.0).c_str(),
-                localization::Select(L"設定錯誤", L"Invalid Settings").data(), MB_OK | MB_ICONWARNING);
-            return 0;
-        }
-    }
-    // The ceiling is the firmware's slowdown point, not its maximum operating
-    // temperature. At or above slowdown a trigger cannot pre-empt anything --
-    // the firmware is already throttling -- and pre-empting it is the whole
-    // premise of this tool. That does permit a trigger above the vendor's
-    // stated maximum operating temperature; it is the owner's decision.
-    if (gpu_slowdown_temperature_c_ &&
-        candidate.trigger_temperature_c >=
-            static_cast<int>(*gpu_slowdown_temperature_c_)) {
-        MessageBoxW(localization::Format(
-                        L"觸發溫度必須低於韌體的 Slowdown T.Limit（{} °C），"
-                        L"否則韌體已經先動作了。",
-                        L"Trigger temperature must be below the firmware Slowdown T.Limit "
-                        L"({} °C); at or above it the firmware is already acting.",
-                        *gpu_slowdown_temperature_c_).c_str(),
+    const auto refuse = [this](const std::wstring& message) {
+        MessageBoxW(message.c_str(),
                     localization::Select(L"設定錯誤", L"Invalid Settings").data(),
                     MB_OK | MB_ICONWARNING);
-        return 0;
-    }
-    if (gpu_absent_) {
-        MessageBoxW(localization::Select(L"這台沒有 NVIDIA GPU，保護設定無處套用。",
-                                         L"There is no NVIDIA GPU here to apply protection "
-                                         L"settings to.")
-                        .data(),
-                    L"GPU Thermal Guard", MB_OK | MB_ICONINFORMATION);
-        return 0;
+    };
+    const SettingsCheck check = CheckSettings(candidate, CurrentCardLimits());
+    switch (check.problem) {
+        case SettingsProblem::None:
+            break;
+        case SettingsProblem::Invalid:
+            refuse(Utf8ToWide(check.detail));
+            return 0;
+        case SettingsProblem::PowerOutsideCard:
+            refuse(localization::Format(L"功率必須落在此 GPU 的 {:.0f}–{:.0f} W 範圍內。",
+                                        L"Power must be within this GPU's {:.0f}–{:.0f} W range.",
+                                        minimum_power_limit_mw_.value_or(0) / 1000.0,
+                                        maximum_power_limit_mw_.value_or(0) / 1000.0));
+            return 0;
+        case SettingsProblem::TriggerNotBelowSlowdown:
+            refuse(localization::Format(
+                L"觸發溫度必須低於韌體的 Slowdown T.Limit（{} °C），"
+                L"否則韌體已經先動作了。",
+                L"Trigger temperature must be below the firmware Slowdown T.Limit "
+                L"({} °C); at or above it the firmware is already acting.",
+                gpu_slowdown_temperature_c_.value_or(0)));
+            return 0;
+        case SettingsProblem::NoGpu:
+            MessageBoxW(localization::Select(L"這台沒有 NVIDIA GPU，保護設定無處套用。",
+                                             L"There is no NVIDIA GPU here to apply protection "
+                                             L"settings to.")
+                            .data(),
+                        L"GPU Thermal Guard", MB_OK | MB_ICONINFORMATION);
+            return 0;
     }
     if (!local_protection_.RequestApply(candidate)) {
         MessageBoxW(localization::Select(L"監控核心尚未就緒或有待處理的套用要求。",
@@ -1437,12 +1475,10 @@ void MainDialog::PollApplyCompletion() {
     const bool applied = completion && (completion->result.status == ApplyStatus::Applied ||
                                         completion->result.status == ApplyStatus::AppliedNotSaved);
     if (applied) {
-        config_ = completion->config;
-        settings_unsaved_ = completion->result.status == ApplyStatus::AppliedNotSaved;
-        const auto max_power = maximum_power_limit_mw_
-            ? std::optional<double>(*maximum_power_limit_mw_ / 1000.0) : std::nullopt;
-        history_chart_.SetThresholds(config_.trigger_temperature_c, config_.safe_power_w, max_power);
-        osd_overlay_.SetThresholds(config_.trigger_temperature_c, config_.safe_power_w, max_power);
+#ifdef GTG_FEATURE_MCP
+        agent_.PersonApplied(config_, completion->config);
+#endif
+        AdoptSettings(*completion);
     }
     SetSettingsDirty(!applied || settings_unsaved_);
     ApplyLocalization();
@@ -1466,6 +1502,22 @@ void MainDialog::PollApplyCompletion() {
     if (completion && !completion->detail.empty()) message += L"\n\n" + completion->detail;
     MessageBoxW(message.c_str(), L"GPU Thermal Guard",
         MB_OK | (applied && !settings_unsaved_ ? MB_ICONINFORMATION : MB_ICONWARNING));
+}
+
+void MainDialog::AdoptSettings(const protection::LocalProtectionWorker::ApplyCompletion& done) {
+    config_ = done.config;
+    settled_ = true;
+    settings_unsaved_ = done.result.status == ApplyStatus::AppliedNotSaved;
+    const auto max_power = maximum_power_limit_mw_
+                               ? std::optional<double>(*maximum_power_limit_mw_ / 1000.0)
+                               : std::nullopt;
+    history_chart_.SetThresholds(config_.trigger_temperature_c, config_.safe_power_w, max_power);
+    osd_overlay_.SetThresholds(config_.trigger_temperature_c, config_.safe_power_w, max_power);
+}
+
+CardLimits MainDialog::CurrentCardLimits() const {
+    return {!gpu_absent_, minimum_power_limit_mw_, maximum_power_limit_mw_,
+            gpu_slowdown_temperature_c_};
 }
 
 LRESULT MainDialog::OnHideToTray(WORD, WORD, HWND, BOOL&) {
@@ -1780,8 +1832,17 @@ void MainDialog::UpdateTopApps(const std::uint64_t now_ms) {
     top_app_alerts_ = mask;
     if (osd_ready_) osd_overlay_.SetTopAppAlerts(mask);
     // Names only where they can be shown; the hosts are sent none.
-    if (!shown || !show_top_app_ || !top_app_sampler_.Running()) {
+    bool wanted = shown;
+#ifdef GTG_FEATURE_CKP
+    // A supervised job loading this machine is named to its paired hosts, a
+    // dashboard here or not; app names still go nowhere.
+    wanted = wanted || (hosts_.Running() && ckp_reading_.present && !ckp_reading_.jobs.empty());
+#endif
+    if (!wanted || !show_top_app_ || !top_app_sampler_.Running()) {
         top_app_sampler_.SetMask(0);
+#ifdef GTG_FEATURE_CKP
+        ckp_named_ = {};
+#endif
         if (top_app_board_ != topapp::Board{}) {
             top_app_board_ = {};
             if (osd_ready_) osd_overlay_.SetTopApps(top_app_board_);
@@ -1793,6 +1854,16 @@ void MainDialog::UpdateTopApps(const std::uint64_t now_ms) {
     // Try-only: when the sampler is publishing at this instant the board keeps
     // what it had, minus any record that has just left its alert.
     const auto result = top_app_sampler_.TryRead();
+#ifdef GTG_FEATURE_CKP
+    if (result) ckp_named_ = result->work;
+    if (!shown) {
+        if (top_app_board_ != topapp::Board{}) {
+            top_app_board_ = {};
+            if (osd_ready_) osd_overlay_.SetTopApps(top_app_board_);
+        }
+        return;
+    }
+#endif
     for (std::size_t r = 0; r < topapp::kRecordCount; ++r) {
         if ((mask & (1U << r)) == 0) {
             top_app_board_[r].reset();
@@ -1803,13 +1874,27 @@ void MainDialog::UpdateTopApps(const std::uint64_t now_ms) {
     if (osd_ready_) osd_overlay_.SetTopApps(top_app_board_);
 }
 
-void MainDialog::UpdateTopAppDetails() {
-    const auto record =
-        osd_ready_ && osd_overlay_.Visible() ? osd_overlay_.DetailsRecord() : std::nullopt;
-    if (!record) {
+void MainDialog::UpdateTopAppDetails([[maybe_unused]] const std::uint64_t now_ms) {
+    const bool shown =
+        osd_ready_ && osd_overlay_.Visible() && osd_overlay_.DetailsRecord().has_value();
+#ifdef GTG_FEATURE_MCP
+    const bool asked = agent_.WantsTopApps(now_ms);
+    if (!asked) {
+        agent_top_apps_.reset();
+        agent_top_apps_since_ms_.reset();
+    } else if (!agent_top_apps_since_ms_) {
+        agent_top_apps_since_ms_ = now_ms;
+    }
+#else
+    constexpr bool asked = false;
+#endif
+    if (!shown && !asked) {
         if (!top_app_details_open_) return;
         top_app_details_open_ = false;
         top_app_sampler_.SetDetails(false);
+#ifdef GTG_FEATURE_CKP
+        ckp_figures_.clear();
+#endif
         // Started for Details alone: off means no thread again. Bounded by
         // one sweep, as the setting's own switch is.
         if (!show_top_app_) top_app_sampler_.Stop();
@@ -1829,9 +1914,133 @@ void MainDialog::UpdateTopAppDetails() {
     top_app_details_open_ = true;
     top_app_sampler_.SetDetails(true);
     // Try-only, as the names: a busy sampler leaves the table as it was.
-    const auto result = top_app_sampler_.TryRead();
-    if (result && result->details) osd_overlay_.SetTopAppDetails(*result->details);
+    auto result = top_app_sampler_.TryRead();
+    if (shown && result && result->details) osd_overlay_.SetTopAppDetails(*result->details);
+#ifdef GTG_FEATURE_CKP
+    if (result) ckp_figures_ = result->jobs;
+#endif
+#ifdef GTG_FEATURE_MCP
+    if (asked && result && result->details) {
+        // A rate needs two sweeps, so the first table lacks the processor, the
+        // GPU and the network. Waiting for them ends before the asker's time
+        // does; what is there by then is the answer.
+        constexpr std::uint64_t kWholeTableMs = 3'500;
+        const topapp::Details& table = *result->details;
+        const bool whole = table.paused || (table.measured & table.available) == table.available;
+        if (whole || now_ms - *agent_top_apps_since_ms_ >= kWholeTableMs) {
+            agent_top_apps_ = std::move(*result->details);
+        }
+    }
+#endif
 }
+
+#ifdef GTG_FEATURE_CKP
+void MainDialog::TickCkp() {
+    // The watcher's only consumers are the sampler's: Details and the names.
+    if (!top_app_sampler_.Running()) {
+        ckp_start_failed_ = false;
+        if (ckp_watcher_.Running()) {
+            ckp_watcher_.Stop();
+            ckp_reading_ = {};
+            ckp_named_ = {};
+            ckp_figures_.clear();
+        }
+    } else if (!ckp_watcher_.Running() && !ckp_start_failed_) {
+        if (!ckp_watcher_.Start()) {
+            ckp_start_failed_ = true;
+            logging::Warning(L"cmdkeeper watcher unavailable: its thread could not be started");
+        }
+    }
+    if (ckp_watcher_.Running()) {
+        if (auto reading = ckp_watcher_.TryRead()) ckp_reading_ = std::move(*reading);
+        // Details opened: read now rather than up to 5 s from now.
+        const bool details =
+            osd_ready_ && osd_overlay_.Visible() && osd_overlay_.DetailsRecord().has_value();
+        if (details && !ckp_details_open_) ckp_watcher_.Wake();
+        ckp_details_open_ = details;
+    }
+
+    // The jobs as plain data, for the sampler to group processes by. A
+    // foreground job is its command line and everything it starts; a
+    // controller or a window program is its own process alone.
+    topapp::JobRoots roots;
+    if (ckp_reading_.present) {
+        roots.reserve(ckp_reading_.jobs.size());
+        for (const ckp::Job& job : ckp_reading_.jobs) {
+            roots.push_back({job.id, job.pid.value_or(0),
+                             job.kind == ckp::JobKind::Foreground && !job.window, job.wsl});
+        }
+    }
+    if (ckp_roots_ && *ckp_roots_ == roots) return;
+    // Try-only: a sampler holding its mailbox takes them on a later tick.
+    if (top_app_sampler_.SetJobs(roots)) ckp_roots_ = std::move(roots);
+}
+
+void MainDialog::PublishCkp(const std::uint64_t now_ms) {
+    if (osd_ready_ && osd_overlay_.DetailsRecord()) {
+        osd_overlay_.SetWork(details::MakeWorkView(ckp_reading_.present, ckp_reading_.jobs,
+                                                   ckp_figures_, ckp_named_, top_app_alerts_));
+    }
+    peer::Link* link = hosts_.Link();
+    if (link == nullptr || now_ms - last_work_publish_ms_ < HostsController::kPublishIntervalMs) {
+        return;
+    }
+    last_work_publish_ms_ = now_ms;
+    // Each job named for a record in alert, with every such record; only its
+    // title leaves this machine.
+    peer::HostWork work;
+    std::vector<std::wstring> ids;
+    for (std::size_t r = 0; r < topapp::kRecordCount; ++r) {
+        const auto record = static_cast<topapp::Record>(r);
+        if ((top_app_alerts_ & topapp::Bit(record)) == 0 || !ckp_named_[r]) continue;
+        const auto job = std::find_if(ckp_reading_.jobs.begin(), ckp_reading_.jobs.end(),
+                                      [&](const ckp::Job& j) { return j.id == *ckp_named_[r]; });
+        if (job == ckp_reading_.jobs.end() || !ckp::Live(job->state)) continue;
+        peer::Record wire = peer::Record::Gpu;
+        switch (record) {
+            case topapp::Record::Gpu:
+                wire = peer::Record::Gpu;
+                break;
+            case topapp::Record::Vram:
+                wire = peer::Record::Vram;
+                break;
+            case topapp::Record::Cpu:
+                wire = peer::Record::Cpu;
+                break;
+            case topapp::Record::Ram:
+                wire = peer::Record::Ram;
+                break;
+        }
+        peer::WorkState state = peer::WorkState::Running;
+        switch (job->state) {
+            case ckp::JobState::Starting:
+                state = peer::WorkState::Starting;
+                break;
+            case ckp::JobState::Ready:
+                state = peer::WorkState::Ready;
+                break;
+            case ckp::JobState::Stopping:
+                state = peer::WorkState::Stopping;
+                break;
+            case ckp::JobState::Detected:
+                state = peer::WorkState::Detected;
+                break;
+            case ckp::JobState::Running:
+            case ckp::JobState::NotLive:
+                break;
+        }
+        const auto known = std::find(ids.begin(), ids.end(), job->id);
+        if (known != ids.end()) {
+            work.entries[static_cast<std::size_t>(known - ids.begin())].records |=
+                peer::WorkBit(wire);
+        } else {
+            ids.push_back(job->id);
+            work.entries.push_back({peer::WorkBit(wire), state, job->title});
+        }
+    }
+    link->PublishWork(work, now_ms);
+}
+#endif
 
 LRESULT MainDialog::OnFpsToggle(WORD, WORD, HWND, BOOL&) {
     const bool enabled = IsDlgButtonChecked(IDC_SHOW_FPS) == BST_CHECKED;
@@ -1909,6 +2118,44 @@ LRESULT MainDialog::OnOsdCardToggle(WORD, WORD, HWND, BOOL&) {
     std::wstring error;
     if (!settings::SaveOsdCard(cards, error)) logging::Warning(error);
     return 0;
+}
+
+LRESULT MainDialog::OnOsdOpacityChanged(WORD, WORD, HWND, BOOL&) {
+    const LRESULT selection = SendDlgItemMessageW(IDC_OSD_OPACITY, CB_GETCURSEL, 0, 0);
+    if (selection < 0 ||
+        static_cast<std::size_t>(selection) >= std::size(settings::kOsdBackgroundOpacitySteps)) {
+        return 0;
+    }
+    const int chosen = settings::kOsdBackgroundOpacitySteps[selection];
+    // Applied at once, like the size beside it: the reader judges it by
+    // looking at the dashboard.
+    osd_overlay_.SetBackgroundOpacity(chosen);
+    std::wstring error;
+    if (!settings::SaveOsdBackgroundOpacity(chosen, error)) logging::Warning(error);
+    return 0;
+}
+
+void MainDialog::RefreshOsdOpacityChoices() {
+    HWND opacity_combo = GetDlgItem(IDC_OSD_OPACITY);
+    if (opacity_combo == nullptr) return;
+    SendMessageW(opacity_combo, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(opacity_combo, CB_RESETCONTENT, 0, 0);
+    int selected = 0;
+    for (std::size_t i = 0; i < std::size(settings::kOsdBackgroundOpacitySteps); ++i) {
+        const int percent = settings::kOsdBackgroundOpacitySteps[i];
+        // The two steps a reader looks for by name: solid, and the look from
+        // before the choice existed.
+        const std::wstring entry =
+            percent == 100 ? std::wstring(localization::Select(L"100%（不透明）", L"100% (opaque)"))
+            : percent == settings::kOsdBackgroundOpacityDefault
+                ? localization::Format(L"{}%（原本）", L"{}% (original)", percent)
+                : std::format(L"{}%", percent);
+        SendMessageW(opacity_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(entry.c_str()));
+        if (percent == osd_overlay_.BackgroundOpacity()) selected = static_cast<int>(i);
+    }
+    SendMessageW(opacity_combo, CB_SETCURSEL, selected, 0);
+    SendMessageW(opacity_combo, WM_SETREDRAW, TRUE, 0);
+    ::InvalidateRect(opacity_combo, nullptr, TRUE);
 }
 
 LRESULT MainDialog::OnLanguageChanged(WORD, WORD, HWND, BOOL&) {
@@ -2087,6 +2334,15 @@ update::SafeInputs MainDialog::UpdateSafeInputs(const std::uint64_t now_ms) cons
     }
     in.trigger_c = config_.trigger_temperature_c;
     in.no_gpu = gpu_absent_;
+#ifdef GTG_FEATURE_MCP
+    in.protection_idle = in.protection_idle && agent_.Quiet(now_ms);
+    if (const auto trial = local_protection_.Snapshot().trial) {
+        in.trial = true;
+        if (trial->remaining_ms > 0 && trial->sequence == trial_shown_) {
+            in.trial_until = trial_until_;
+        }
+    }
+#endif
 #ifdef GTG_FEATURE_OVERLAY
     const auto overlay = overlay::integration::GetStatus();
     in.overlay_sessions = overlay.installing + overlay.visible + overlay.hidden;
@@ -2163,6 +2419,16 @@ void MainDialog::ShowTrayMenu() {
     if (menu == nullptr) return;
     AppendMenuW(menu, MF_STRING | MF_DEFAULT, IDM_TRAY_OPEN,
                 localization::Select(L"開啟 GPU Thermal Guard", L"Open GPU Thermal Guard").data());
+    // Only while the Tray holds safe power. After a driver reset this is the
+    // one way back: nothing offers it, so nothing takes the focus while the
+    // reader is saving work.
+    if (const auto held = local_protection_.Snapshot(); !service_connected_ && held.safe_latched) {
+        AppendMenuW(
+            menu,
+            MF_STRING | (held.state == ProtectionState::ReadyToRestore ? MF_ENABLED : MF_GRAYED),
+            IDM_TRAY_RESTORE_POWER,
+            localization::Select(L"恢復正常功率...", L"Restore Normal Power...").data());
+    }
     AppendMenuW(menu, MF_STRING, IDM_TRAY_REFRESH,
                 localization::Select(L"立即重新整理", L"Refresh Now").data());
     AppendMenuW(menu, MF_STRING | (osd_overlay_.Wanted() ? MF_CHECKED : MF_UNCHECKED),
@@ -2187,8 +2453,14 @@ void MainDialog::ShowTrayMenu() {
     // For another program on this machine to read; off unless turned on here.
     AppendMenuW(menu, MF_STRING | (hosts_.LogOn() ? MF_CHECKED : MF_UNCHECKED), IDM_TRAY_HOSTS_LOG,
                 localization::Select(L"輸出主機記錄檔", L"Write Hosts Log").data());
+#ifdef GTG_FEATURE_MCP
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_AGENT,
+                localization::Select(L"Agent 存取...", L"Agent Access...").data());
+#endif
     AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_LOG,
                 localization::Select(L"開啟診斷記錄檔", L"Open Diagnostic Log").data());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_DRIVER_EVENT,
+                localization::Select(L"上次驅動事件...", L"Last Driver Event...").data());
 #ifdef GTG_FEATURE_UPDATE
     updates_.AddMenuItems(menu);
 #endif
@@ -2298,6 +2570,9 @@ void MainDialog::RefreshSnapshot() {
         }
         if (!service_connected_) logging::Info(L"connected to protection service; tray is read-only");
         service_connected_ = true;
+        if (supervision::TakeDriverReset()) {
+            supervision::ReportSafePower(supervision::SafePower::Service, 0);
+        }
         JournalSnapshot(*selected, nullptr);
         HandleServiceResponse(service_response);
     } else {
@@ -2308,11 +2583,17 @@ void MainDialog::RefreshSnapshot() {
         }
         service_connected_ = false;
         const auto now = static_cast<std::uint64_t>(GetTickCount64());
-        if (!apply_pending_ && !local_protection_.IsRunning() &&
+        // A worker that stopped with a change in hand has an answer waiting.
+        bool change_running = apply_pending_;
+#ifdef GTG_FEATURE_MCP
+        change_running = change_running || agent_.ChangeRunning();
+#endif
+        if (!change_running && !local_protection_.IsRunning() &&
             now - last_worker_start_attempt_ms_ >= 2'000) {
             last_worker_start_attempt_ms_ = now;
             last_local_trip_sequence_ = 0;
-            if (local_protection_.Start(config_, settings::LoadSafeLatch())) {
+            if (local_protection_.Start(
+                    config_, {settings::LoadSafeLatch(), settings::LoadDriverResetLatch()})) {
                 logging::Info(L"dedicated local protection worker started; cadence=200 ms");
             } else {
                 logging::Error(L"unable to start dedicated local protection worker");
@@ -2323,21 +2604,66 @@ void MainDialog::RefreshSnapshot() {
     }
 }
 
+void MainDialog::StartWindowsGpu() {
+    if (windows_gpu_.Running()) return;
+    const wingpu::Sources sources = windows_gpu_.Start();
+    osd_overlay_.SetUnsourcedRecords(
+        compact::UnsourcedWithout(sources.gpu, sources.vram, sources.temperature));
+    logging::Info(std::format(
+        L"no NVIDIA GPU; Windows readings: adapter={} gpu={} vram={} temperature={}",
+        windows_gpu_.adapter_name().empty() ? L"none" : windows_gpu_.adapter_name(),
+        sources.gpu, sources.vram, sources.temperature));
+}
+
 void MainDialog::RenderUnavailable(const std::wstring& status) {
+#ifdef GTG_FEATURE_MCP
+    agent_card_.reset();
+#endif
     osd_overlay_.SetCurrentPowerLimit(std::nullopt);
     latest_cpu_utilization_percent_ = SampleCpuUtilization();
-    telemetry_history_.AddSample({GetTickCount64(), std::nullopt, std::nullopt,
-                                  std::nullopt, std::nullopt, std::nullopt,
+    // Without an NVIDIA GPU, Windows' own readings: the newest the thread has
+    // published, or the last one taken while it was publishing. One 3 s old
+    // is not now. They are shown and never acted on.
+    std::optional<double> temperature;
+    std::optional<double> gpu_percent;
+    std::optional<double> vram_percent;
+    std::optional<double> vram_used_gib;
+    std::optional<double> vram_total_gib;
+    if (gpu_absent_) {
+        if (auto latest = windows_gpu_.TryLatest()) windows_gpu_reading_ = std::move(latest);
+    }
+    const std::uint64_t now_ms = GetTickCount64();
+    if (gpu_absent_ && windows_gpu_reading_ && windows_gpu_reading_->taken_ms + 3'000 > now_ms) {
+        const wingpu::Reading& reading = *windows_gpu_reading_;
+        temperature = reading.temperature_c;
+        gpu_percent = reading.gpu_percent;
+        if (reading.memory && reading.memory->total_bytes > 0) {
+            const auto used = static_cast<double>(reading.memory->used_bytes);
+            const auto total = static_cast<double>(reading.memory->total_bytes);
+            vram_percent = 100.0 * used / total;
+            vram_used_gib = used / kBytesPerGiB;
+            vram_total_gib = total / kBytesPerGiB;
+        }
+    }
+    telemetry_history_.AddSample({now_ms, temperature, std::nullopt, vram_percent,
+                                  vram_used_gib, gpu_percent,
                                   latest_cpu_utilization_percent_});
     history_chart_.NotifyDataChanged();
     osd_overlay_.RequestRefresh();
-    SetControlText(IDC_GPU_NAME, gpu_absent_
-                                     ? localization::Select(L"沒有 NVIDIA GPU", L"No NVIDIA GPU")
-                                     : localization::Select(L"無法取得", L"Unavailable"));
+    const std::wstring_view absent = localization::Select(L"沒有 NVIDIA GPU", L"No NVIDIA GPU");
+    SetControlText(IDC_GPU_NAME,
+                   !gpu_absent_ ? std::wstring(localization::Select(L"無法取得", L"Unavailable"))
+                   : windows_gpu_.adapter_name().empty()
+                       ? std::wstring(absent)
+                       : std::format(L"{} ({})", windows_gpu_.adapter_name(), absent));
     SetControlText(IDC_GPU_VBIOS, L"—");
-    SetControlText(IDC_GPU_TEMP, L"—");
+    SetControlText(IDC_GPU_TEMP, temperature ? std::format(L"{:.1f} °C", *temperature) : L"—");
     SetControlText(IDC_GPU_POWER, L"—");
-    SetControlText(IDC_GPU_VRAM, L"—");
+    SetControlText(IDC_GPU_VRAM,
+                   vram_percent && vram_used_gib && vram_total_gib
+                       ? std::format(L"{:.0f}% · {:.1f} / {:.1f} GiB", *vram_percent,
+                                     *vram_used_gib, *vram_total_gib)
+                       : L"—");
     SetControlText(IDC_GPU_LIMIT, L"—");
     SetControlText(IDC_GPU_THERMAL, L"—");
     if (gpu_absent_) {
@@ -2442,6 +2768,9 @@ void MainDialog::ApplyFirstRunDefaults(const nvml::DeviceSnapshot& s) {
 
 void MainDialog::RenderSnapshot(const nvml::DeviceSnapshot& s) {
     timing::SlowUiScope phase(L"main.snapshot.render");
+#ifdef GTG_FEATURE_MCP
+    agent_card_ = s;
+#endif
     minimum_power_limit_mw_ = s.minimum_power_limit_mw;
     maximum_power_limit_mw_ = s.maximum_power_limit_mw;
     if (first_run_ && !first_run_defaults_applied_) ApplyFirstRunDefaults(s);
@@ -2503,7 +2832,9 @@ void MainDialog::HandleLocalProtection() {
     timing::SlowUiScope phase(L"main.protection.presentation");
     const auto snapshot = local_protection_.Snapshot();
 #ifdef GTG_FEATURE_UPDATE
+    // A trial would end with GTG, before the time that was promised for it.
     protection_idle_ = snapshot.running && snapshot.nvml_ready && !snapshot.safe_latched &&
+                       !snapshot.trial &&
                        (snapshot.state == ProtectionState::Armed ||
                         snapshot.state == ProtectionState::MonitorOnly);
 #endif
@@ -2517,23 +2848,31 @@ void MainDialog::HandleLocalProtection() {
         history_chart_.AddTripMarker(GetTickCount64());
         restore_prompt_gate_.Reset();
         RequestUiSnapshot(snapshot::Reason::ThermalTrigger);
-        RevealProtectionWithoutActivation();
-        ShowProtectionAlert(
-            localization::Select(L"GPU Thermal Guard 已介入",
-                                 L"GPU Thermal Guard intervened").data(),
-            config_.auto_restore
-                ? localization::Select(
-                    L"GPU 溫度已達到保護條件，功率已降至安全設定；穩定冷卻後將自動恢復。",
-                    L"GPU temperature reached the protection condition. Safe power is active and will restore automatically after stable cooling.").data()
-                : localization::Select(
-                    L"GPU 溫度已達到保護條件，功率已降至安全設定；穩定冷卻後可手動恢復。",
-                    L"GPU temperature reached the protection condition. Safe power is active; restore is manual after stable cooling.").data(),
-            NIIF_WARNING);
+        // The supervisor's own alert already says a driver reset, and stays.
+        if (!snapshot.driver_reset_latched) {
+            RevealProtectionWithoutActivation();
+            ShowProtectionAlert(
+                localization::Select(L"GPU Thermal Guard 已介入", L"GPU Thermal Guard intervened")
+                    .data(),
+                config_.auto_restore
+                    ? localization::Select(
+                          L"GPU 溫度已達到保護條件，功率已降至安全設定；穩定冷卻後將自動恢復。",
+                          L"GPU temperature reached the protection condition. Safe power is active and will restore automatically after stable cooling.")
+                          .data()
+                    : localization::Select(
+                          L"GPU 溫度已達到保護條件，功率已降至安全設定；穩定冷卻後可手動恢復。",
+                          L"GPU temperature reached the protection condition. Safe power is active; restore is manual after stable cooling.")
+                          .data(),
+                NIIF_WARNING);
+        }
     }
 
     // RenderUnavailable says it; there is no protection to present.
     if (snapshot.gpu_absent) {
-        gpu_absent_ = true;
+        if (!gpu_absent_) {
+            gpu_absent_ = true;
+            StartWindowsGpu();
+        }
         return;
     }
     if (!snapshot.running || !snapshot.nvml_ready) {
@@ -2545,6 +2884,15 @@ void MainDialog::HandleLocalProtection() {
         }
         return;
     }
+
+    // A running trial is told wherever the guard is doing its usual work.
+    const std::wstring trial = TrialStatus(snapshot);
+    const auto status = [&](const std::wstring_view usual) {
+        return trial.empty() ? std::wstring(usual) : trial;
+    };
+    const auto tooltip = [&](std::wstring usual) {
+        return trial.empty() ? usual : std::format(L"{}\n{}", usual, trial);
+    };
 
     if (snapshot.state == ProtectionState::GpuUnavailable) {
         SetStatus(
@@ -2570,6 +2918,16 @@ void MainDialog::HandleLocalProtection() {
         SetTrayVisual(IDI_TRAY_FAULT,
             localization::Select(L"GPU Thermal Guard — 安全功率尚未驗證",
                                  L"GPU Thermal Guard — Safe power not verified").data());
+    } else if (snapshot.safe_latched && snapshot.driver_reset_latched) {
+        SetStatus(
+            localization::Select(
+                L"GPU 驅動曾重置；保持安全功率。確認穩定後，從通知區圖示選單恢復",
+                L"GPU driver was reset; safe power held. Restore from the tray menu once stable"),
+            StatusVisual::Warning);
+        SetTrayVisual(IDI_TRAY_WARNING,
+                      localization::Select(L"GPU Thermal Guard — 驅動曾重置，保持安全功率",
+                                           L"GPU Thermal Guard — Driver was reset; safe power held")
+                          .data());
     } else if (snapshot.safe_latched) {
         const bool ready = snapshot.state == ProtectionState::ReadyToRestore;
         SetStatus(
@@ -2596,47 +2954,55 @@ void MainDialog::HandleLocalProtection() {
                                        L"Near trigger temperature and rising; awaiting trend confirmation"),
                   StatusVisual::Warning);
         SetTrayVisual(IDI_TRAY_WARNING,
-            localization::Select(L"GPU Thermal Guard — 接近觸發溫度",
-                                 L"GPU Thermal Guard — Near trigger temperature").data());
+                      tooltip(std::wstring(localization::Select(
+                                  L"GPU Thermal Guard — 接近觸發溫度",
+                                  L"GPU Thermal Guard — Near trigger temperature")))
+                          .c_str());
     } else if (snapshot.state == ProtectionState::MonitorOnly) {
         // Neutral, not Warning: this is a supported way to run the tool, and a
         // colour that reads as trouble on a correctly behaving machine teaches
         // the reader to stop looking at it. The words still refuse to say
         // `armed`, because what happens when the card gets hot is nothing.
-        SetStatus(localization::Select(
+        SetStatus(status(localization::Select(
                       L"以 200 ms 監控中；設定安全功率即可啟用保護",
-                      L"Monitoring at 200 ms; set a Safe Power to enable protection"),
+                      L"Monitoring at 200 ms; set a Safe Power to enable protection")),
                   StatusVisual::Neutral);
         if (snapshot.temperature_c.has_value()) {
             SetTrayVisual(IDI_APP,
-                localization::Format(L"GPU Thermal Guard — {} °C · 監控中",
-                                     L"GPU Thermal Guard — {} °C · Monitoring",
-                                     *snapshot.temperature_c).c_str());
+                          tooltip(localization::Format(L"GPU Thermal Guard — {} °C · 監控中",
+                                                       L"GPU Thermal Guard — {} °C · Monitoring",
+                                                       *snapshot.temperature_c))
+                              .c_str());
         }
     } else if (snapshot.state == ProtectionState::Armed) {
-        SetStatus(localization::Select(L"保護已待命；獨立核心以 200 ms 節拍監控",
-                                       L"Protection armed; dedicated worker monitors at 200 ms"),
+        SetStatus(status(localization::Select(
+                      L"保護已待命；獨立核心以 200 ms 節拍監控",
+                      L"Protection armed; dedicated worker monitors at 200 ms")),
                   StatusVisual::Armed);
         if (snapshot.temperature_c.has_value()) {
             SetTrayVisual(IDI_TRAY_ARMED,
-                localization::Format(L"GPU Thermal Guard — {} °C · 保護待命",
-                                     L"GPU Thermal Guard — {} °C · Armed",
-                                     *snapshot.temperature_c).c_str());
+                          tooltip(localization::Format(L"GPU Thermal Guard — {} °C · 保護待命",
+                                                       L"GPU Thermal Guard — {} °C · Armed",
+                                                       *snapshot.temperature_c))
+                              .c_str());
         }
     }
 
     // Presentation only: cooling does not release a verified safety latch.
     if (snapshot.safe_latched && status_visual_ != StatusVisual::Fault) {
         osd_overlay_.SetStatus(
-            snapshot.state == ProtectionState::ReadyToRestore
+            snapshot.driver_reset_latched
+                ? localization::Select(L"ALERT · 驅動曾重置", L"ALERT · Driver was reset")
+            : snapshot.state == ProtectionState::ReadyToRestore
                 ? localization::Select(L"ALERT · 等待恢復", L"ALERT · Awaiting restore")
                 : localization::Select(L"ALERT · 安全功率已鎖定", L"ALERT · Safe power locked"),
             OsdVisual::Protected);
     }
 
-    if ((!config_.auto_restore || snapshot.auto_restore_exhausted) && restore_prompt_gate_.ShouldPrompt(
-            snapshot.safe_latched,
-            snapshot.state == ProtectionState::ReadyToRestore)) {
+    if (!snapshot.driver_reset_latched &&
+        (!config_.auto_restore || snapshot.auto_restore_exhausted) &&
+        restore_prompt_gate_.ShouldPrompt(snapshot.safe_latched,
+                                          snapshot.state == ProtectionState::ReadyToRestore)) {
         ShowMainWindow();
         const int answer = MessageBoxW(
             localization::Format(
@@ -2652,6 +3018,35 @@ void MainDialog::HandleLocalProtection() {
             : L"user declined restore; safe latch retained");
         if (answer == IDYES) local_protection_.RequestManualRestore();
     }
+}
+
+std::wstring MainDialog::TrialStatus(const protection::WorkerSnapshot& snapshot) {
+    if (!snapshot.trial) return {};
+    const protection::TrialSnapshot& trial = *snapshot.trial;
+    if (trial.remaining_ms <= 0) {
+        return localization::Format(L"試用 {} W 已結束，GPU 降溫後回到 {} W",
+                                    L"The {} W trial is over; back to {} W once the GPU is cooler",
+                                    trial.working_power_w, trial.saved_power_w);
+    }
+
+    if (trial_shown_ != trial.sequence) {
+        trial_shown_ = trial.sequence;
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        ULARGE_INTEGER ends{};
+        ends.LowPart = now.dwLowDateTime;
+        ends.HighPart = now.dwHighDateTime;
+        ends.QuadPart += static_cast<std::uint64_t>(trial.remaining_ms) * 10'000U;
+        const FILETIME utc{ends.LowPart, ends.HighPart};
+        FILETIME local{};
+        SYSTEMTIME clock{};
+        trial_until_ = FileTimeToLocalFileTime(&utc, &local) && FileTimeToSystemTime(&local, &clock)
+                           ? std::format(L"{:02}:{:02}", clock.wHour, clock.wMinute)
+                           : L"?";
+    }
+    return localization::Format(L"Agent 試用 {} W，到 {} 回到 {} W；保護照常",
+                                L"An agent is trying {} W until {}, then {} W; protection is on",
+                                trial.working_power_w, trial_until_, trial.saved_power_w);
 }
 
 void MainDialog::JournalSnapshot(const nvml::DeviceSnapshot& s,
@@ -2697,6 +3092,9 @@ void MainDialog::JournalSnapshot(const nvml::DeviceSnapshot& s,
 
 void MainDialog::HandleServiceResponse(const ipc::Response& response) {
     timing::SlowUiScope phase(L"main.service.presentation");
+#ifdef GTG_FEATURE_MCP
+    agent_service_ = response;
+#endif
     const bool latched = (response.flags & ipc::SafeLatched) != 0;
     const bool ready = (response.flags & ipc::ReadyToRestore) != 0;
     const auto service_state = static_cast<ProtectionState>(response.protection_state);
@@ -3006,7 +3404,9 @@ void MainDialog::ApplyLocalization() {
 
     SetControlText(IDC_OSD_SCALE_LABEL, text(L"OSD 大小", L"OSD Size"));
     SetControlText(IDC_OSD_CARD, text(L"卡片", L"Cards"));
+    SetControlText(IDC_OSD_OPACITY_LABEL, text(L"OSD 背景", L"OSD Background"));
     RefreshOsdScaleChoices();
+    RefreshOsdOpacityChoices();
 }
 
 void MainDialog::RefreshOsdScaleChoices() {
@@ -3044,17 +3444,20 @@ void MainDialog::RefreshOsdScaleChoices() {
 
 void MainDialog::RefreshSettingsDirtyState() {
     if (apply_pending_) return;
+    SetSettingsDirty(settings_unsaved_ || SettingsEdited());
+}
+
+bool MainDialog::SettingsEdited() const {
     bool normal_ok{}, safe_ok{}, temp_ok{};
     const UINT normal = ReadUnsignedControl(IDC_NORMAL_POWER, normal_ok);
     const UINT safe = ReadUnsignedControl(IDC_SAFE_POWER, safe_ok);
     const UINT trigger = ReadUnsignedControl(IDC_TRIGGER_TEMP, temp_ok);
     const bool auto_restore = IsDlgButtonChecked(IDC_AUTO_RESTORE) == BST_CHECKED;
-    const bool dirty = settings_unsaved_ || !normal_ok || !safe_ok || !temp_ok ||
+    return !normal_ok || !safe_ok || !temp_ok ||
         normal != static_cast<UINT>(config_.normal_power_w) ||
         safe != static_cast<UINT>(config_.safe_power_w) ||
         trigger != static_cast<UINT>(config_.trigger_temperature_c) ||
         auto_restore != config_.auto_restore;
-    SetSettingsDirty(dirty);
 }
 
 namespace {
@@ -3344,9 +3747,183 @@ LRESULT MainDialog::OnHosts(WORD, WORD, HWND, BOOL&) {
     return 0;
 }
 
+#ifdef GTG_FEATURE_MCP
+void MainDialog::AllowAgents(const settings::AgentPreference& preference) {
+    agent_preference_ = preference;
+    agent_.Allow({preference.read, preference.tune, preference.protect, preference.release,
+                  preference.minimum_w, preference.maximum_w});
+}
+
+LRESULT MainDialog::OnTrayAgent(WORD, WORD, HWND, BOOL&) {
+    AgentDialog::Shown shown;
+    shown.minimum_w = WattsFrom(minimum_power_limit_mw_);
+    shown.maximum_w = WattsFrom(maximum_power_limit_mw_);
+    shown.listening = agent_.Listening();
+    shown.problem = agent_.Problem();
+    shown.guide = agent::GuideText(agent::Utf8(AgentProgram().wstring()), AgentVersion());
+    AgentDialog dialog(agent_preference_, shown,
+                       [this](const settings::AgentPreference& now) { AllowAgents(now); });
+    (void)dialog.DoModal(m_hWnd);
+    return 0;
+}
+
+agent::Situation MainDialog::AgentSituation() {
+    agent::Situation now;
+    now.saved = config_;
+    now.settled = settled_;
+    now.card = CurrentCardLimits();
+    now.change_running = apply_pending_;
+    now.service_owns = service_connected_;
+#ifdef GTG_FEATURE_UPDATE
+    now.update = updates_.HandingOver() ? agent::UpdateStep::HandedOver
+                 : updates_.Waiting()   ? agent::UpdateStep::Waiting
+                                        : agent::UpdateStep::None;
+#endif
+    if (service_connected_) {
+        now.state = static_cast<ProtectionState>(agent_service_.protection_state);
+        now.held = (agent_service_.flags & ipc::SafeLatched) != 0;
+        if (agent_service_.temperature_c >= 0) now.temperature_c = agent_service_.temperature_c;
+        return now;
+    }
+
+    const protection::WorkerSnapshot worker = local_protection_.Snapshot();
+    now.worker_ready = worker.running && worker.nvml_ready;
+    now.state = worker.state;
+    now.held = worker.safe_latched;
+    now.held_for_driver_reset = worker.driver_reset_latched;
+    now.temperature_c = worker.temperature_c;
+    now.trial_running = worker.trial.has_value();
+    return now;
+}
+
+agent_answers::Readings MainDialog::AgentReadings() {
+    agent_answers::Readings readings;
+    readings.trips = trigger_count_;
+    if (show_fps_) {
+        // The clock the observer's times are on: both are the performance
+        // counter.
+        const auto counter = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch());
+        readings.fps = agent_answers::FpsNow(fps_history_.Current(),
+                                             static_cast<std::uint64_t>(counter.count()));
+    }
+    if (!agent_card_) return readings;
+    const nvml::DeviceSnapshot& card = *agent_card_;
+    // The look that filled `agent_card_` is the newest in the history too.
+    if (const telemetry::Sample* sample = telemetry_history_.Latest()) {
+        const std::uint64_t now_ms = GetTickCount64();
+        readings.taken = {sample->monotonic_ms,
+                          now_ms > sample->monotonic_ms ? now_ms - sample->monotonic_ms : 0};
+    }
+    if (card.temperature_c) readings.temperature_c = static_cast<int>(*card.temperature_c);
+    const auto watts = [](const std::optional<unsigned int> milliwatts) {
+        return milliwatts ? std::optional<double>(*milliwatts / 1000.0) : std::nullopt;
+    };
+    const auto gib = [](const std::optional<std::uint64_t> bytes) {
+        return bytes ? std::optional<double>(static_cast<double>(*bytes) / kBytesPerGiB)
+                     : std::nullopt;
+    };
+    readings.gpu_name = card.name;
+    readings.power_w = watts(card.power_usage_mw);
+    readings.power_limit_w = watts(card.configured_power_limit_mw);
+    readings.default_limit_w = watts(card.default_power_limit_mw);
+    if (card.gpu_utilization_percent) readings.gpu_load_percent = *card.gpu_utilization_percent;
+    readings.vram_used_gib = gib(card.memory_used_bytes);
+    readings.vram_total_gib = gib(card.memory_total_bytes);
+    return readings;
+}
+
+std::string MainDialog::AgentVersion() {
+    constexpr std::wstring_view version = GTG_VERSION_DISPLAY;
+    std::string text;
+    for (const wchar_t c : version)
+        text.push_back(static_cast<char>(c));
+    return text;
+}
+
+std::optional<std::string> MainDialog::AgentTopApps() {
+    if (!agent_top_apps_) return std::nullopt;
+    std::vector<agent_answers::Job> jobs;
+#ifdef GTG_FEATURE_CKP
+    if (ckp_reading_.present) {
+        for (const ckp::Job& job : ckp_reading_.jobs) {
+            if (!ckp::Live(job.state)) continue;
+            agent_answers::Job entry;
+            entry.title = job.title;
+            const auto figures =
+                std::find_if(ckp_figures_.begin(), ckp_figures_.end(),
+                             [&](const topapp::JobFigures& f) { return f.key == job.id; });
+            if (figures != ckp_figures_.end()) {
+                entry.processes = figures->processes;
+                entry.values = figures->values;
+            }
+            jobs.push_back(std::move(entry));
+        }
+    }
+#endif
+    return agent_answers::TopAppsJson(*agent_top_apps_, jobs);
+}
+
+std::string MainDialog::AgentHosts(const std::uint64_t now_ms) {
+    return agent_answers::HostsJson(hosts_.MakeFrame(now_ms), hosts_.TableReadAt());
+}
+
+protection::LocalProtectionWorker& MainDialog::AgentWorker() {
+    return local_protection_;
+}
+
+// As Save & Apply, without its message: the fields follow unless the reader is
+// in the middle of changing them.
+void MainDialog::AgentApplied(const protection::LocalProtectionWorker::ApplyCompletion& done) {
+    const bool editing = SettingsEdited();
+    AdoptSettings(done);
+    if (!editing) {
+        SetDlgItemInt(IDC_NORMAL_POWER, static_cast<UINT>(config_.normal_power_w), FALSE);
+        SetDlgItemInt(IDC_SAFE_POWER, static_cast<UINT>(config_.safe_power_w), FALSE);
+        SetDlgItemInt(IDC_TRIGGER_TEMP, static_cast<UINT>(config_.trigger_temperature_c), FALSE);
+        CheckDlgButton(IDC_AUTO_RESTORE, config_.auto_restore ? BST_CHECKED : BST_UNCHECKED);
+    }
+    RefreshSettingsDirtyState();
+}
+#endif
+
 LRESULT MainDialog::OnTrayHostsLog(WORD, WORD, HWND, BOOL&) {
     std::wstring error;
     if (!hosts_.SetLogOn(!hosts_.LogOn(), error)) logging::Warning(error);
+    return 0;
+}
+
+LRESULT MainDialog::OnTrayRestorePower(WORD, WORD, HWND, BOOL&) {
+    const bool driver_reset = local_protection_.Snapshot().driver_reset_latched;
+    const std::wstring question =
+        driver_reset
+            ? localization::Format(
+                  L"GPU 驅動曾經重置，目前保持安全功率 {} W。\n\n"
+                  L"確認 GPU 已經穩定，要將功率恢復為 {} W 嗎？",
+                  L"The GPU driver was reset, and safe power ({} W) is in effect.\n\n"
+                  L"Has the GPU been stable? Restore power to {} W?",
+                  config_.safe_power_w, config_.normal_power_w)
+            : localization::Format(L"目前保持安全功率 {} W。\n\n要將功率恢復為 {} W 嗎？",
+                                   L"Safe power ({} W) is in effect.\n\nRestore power to {} W?",
+                                   config_.safe_power_w, config_.normal_power_w);
+    const int answer = MessageBoxW(question.c_str(),
+                                   localization::Select(L"GPU Thermal Guard — 恢復正常功率",
+                                                        L"GPU Thermal Guard — Restore Normal Power")
+                                       .data(),
+                                   MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    if (answer != IDYES) return 0;
+
+    logging::Info(std::format(L"user requested normal power from the tray menu; driver_reset={}",
+                              driver_reset));
+    local_protection_.RequestManualRestore();
+    return 0;
+}
+
+// The supervisor holds what the driver reported, and the window that tells it.
+LRESULT MainDialog::OnTrayDriverEvent(WORD, WORD, HWND, BOOL&) {
+    if (!supervision::ShowLastDriverEvent()) {
+        logging::Warning(L"no supervisor to show the last driver event");
+    }
     return 0;
 }
 
@@ -3357,7 +3934,18 @@ void MainDialog::UpdateHostsRecord(const std::uint64_t now_ms) {
     const auto& table = hosts_.Table();
     const bool placed = hosts_.Running() && table && !table->hosts.empty();
     osd_overlay_.SetHostsEnabled(placed);
-    osd_overlay_.SetHosts(placed ? osd_hosts::MakeView(*table, now_ms) : osd_hosts::View{});
+    osd_hosts::View view;
+    if (placed) {
+        view = osd_hosts::MakeView(*table, now_ms);
+        // Every paired host, for the Host View: built here rather than when the
+        // view opens, so the double-click that opens it has a page to show.
+        view.all = host_view::MakeHosts(*table, now_ms, hosts_.Sessions());
+        constexpr int kVersion[] = {GTG_VERSION_COMMA};
+        view.own_version = {static_cast<std::uint8_t>(kVersion[0]),
+                            static_cast<std::uint8_t>(kVersion[1]),
+                            static_cast<std::uint8_t>(kVersion[2])};
+    }
+    osd_overlay_.SetHosts(std::move(view));
 }
 
 LRESULT MainDialog::OnPowerBroadcast(UINT, const WPARAM event, LPARAM, BOOL& handled) {

@@ -14,7 +14,9 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <stdexcept>
 #include <string>
@@ -31,6 +33,7 @@
 #include "update/digest.hpp"
 #include "update/files.hpp"
 #include "update/handoff.hpp"
+#include "update/host_address.hpp"
 #include "update/hosts_trigger.hpp"
 #include "update/hosts_updates.hpp"
 #include "update/hosts_wire.hpp"
@@ -41,10 +44,12 @@
 #include "update/preconditions.hpp"
 #include "update/preference.hpp"
 #include "update/safe_moment.hpp"
+#include "update/serve.hpp"
 #include "update/source.hpp"
 #include "update/tray_badge.hpp"
 #include "update/trust.hpp"
 #include "update/work_folder.hpp"
+#include "update/worker.hpp"
 
 namespace {
 
@@ -377,6 +382,9 @@ void TestSafeMoment() {
     Require(SafeMoment(in) == Wait::Overlay, "a game draws the overlay: wait");
     in.protection_idle = false;
     Require(SafeMoment(in) == Wait::Protection, "protection busy comes first");
+    in.trial = true;
+    in.trial_until = L"14:05";
+    Require(SafeMoment(in) == Wait::Trial, "and an agent's trial is named as what it is");
 
     // No NVIDIA GPU: no protection to interrupt and no temperature to wait for.
     SafeInputs none;
@@ -384,6 +392,13 @@ void TestSafeMoment() {
     Require(SafeMoment(none) == Wait::None, "no GPU, no overlay: now");
     none.overlay_sessions = 1;
     Require(SafeMoment(none) == Wait::Overlay, "no GPU, a game draws the overlay: wait");
+    // Without NVIDIA the samples may carry Windows' own temperature, which is
+    // shown and never acted on: a hot integrated GPU holds nothing back.
+    SafeInputs hot;
+    hot.no_gpu = true;
+    hot.temperature_c = 95.0;
+    hot.trigger_c = 85;
+    Require(SafeMoment(hot) == Wait::None, "a Windows temperature over the trigger: now");
 }
 
 std::string Narrow(const std::wstring& text) {
@@ -929,6 +944,471 @@ void TestReleasesLoopback() {
     const FetchResult nothing = FetchBounded(ManifestUrl(closed), 100, closed.policy, closed.agent);
     Require(nothing.status == FetchResult::Status::Failed && nothing.error != 0,
             "nothing listening: a failure with its error");
+}
+
+// The addresses an update from another GTG may use: the source this machine
+// names, and the allow list of the machine that serves.
+void TestHostAddress() {
+    Require(ParseIpv4(L"192.168.0.23") == std::optional<Ipv4>(0xC0A80017u) &&
+                ParseIpv4(L"0.0.0.0") == std::optional<Ipv4>(0u) &&
+                ParseIpv4(L"255.255.255.255") == std::optional<Ipv4>(0xFFFFFFFFu),
+            "dotted decimal");
+    for (const wchar_t* bad :
+         {L"", L"192.168.0", L"192.168.0.23.1", L"192.168.0.256", L"192.168.00.23",
+          L"192.168.0.023", L"192.168.0.", L".192.168.0.1", L" 192.168.0.1", L"192.168.0.1 ",
+          L"192.168.0x1.1", L"1921.68.0.1", L"192..168.0", L"-1.0.0.0"}) {
+        Require(!ParseIpv4(bad), "not an address: " + Narrow(bad));
+    }
+    Require(FormatIpv4(0xC0A80017u) == L"192.168.0.23", "formatted back");
+
+    // The edges of the three private ranges, and what lies just outside.
+    for (const wchar_t* inside : {L"10.0.0.0", L"10.255.255.255", L"172.16.0.0", L"172.31.255.255",
+                                  L"192.168.0.0", L"192.168.255.255"}) {
+        Require(IsPrivateIpv4(*ParseIpv4(inside)), "private: " + Narrow(inside));
+    }
+    for (const wchar_t* outside : {L"9.255.255.255", L"11.0.0.0", L"172.15.255.255", L"172.32.0.0",
+                                   L"192.167.255.255", L"192.169.0.0", L"127.0.0.1", L"8.8.8.8",
+                                   L"169.254.1.1", L"0.0.0.0", L"255.255.255.255", L"100.64.0.1"}) {
+        Require(!IsPrivateIpv4(*ParseIpv4(outside)), "not private: " + Narrow(outside));
+    }
+
+    Require(ParseHostSource(L"http://192.168.0.23") == HostAddress{0xC0A80017u, kServePort} &&
+                ParseHostSource(L"HTTP://192.168.0.23/") == HostAddress{0xC0A80017u, kServePort} &&
+                ParseHostSource(L"http://10.1.2.3:8080") == HostAddress{0x0A010203u, 8080},
+            "a GTG address, its port optional");
+    for (const wchar_t* bad :
+         {L"https://192.168.0.23", L"http://gtg-box", L"http://gtg-box.local:29481",
+          L"http://192.168.0.23/gtg-update.json", L"http://192.168.0.23//",
+          L"http://192.168.0.23?x=1", L"http://user@192.168.0.23", L"http://192.168.0.23:0",
+          L"http://192.168.0.23:65536", L"http://192.168.0.23:", L"http://192.168.0.23:080",
+          L"http://8.8.8.8", L"http://127.0.0.1", L"http://", L"192.168.0.23",
+          L" http://192.168.0.23", L"http://[::1]", L"http:/192.168.0.23",
+          L"\\\\192.168.0.23\\share"}) {
+        Require(!ParseHostSource(bad), "not a GTG address: " + Narrow(bad));
+    }
+    Require(FormatHostSource({0xC0A80017u, kServePort}) == L"http://192.168.0.23" &&
+                FormatHostSource({0xC0A80017u, 8080}) == L"http://192.168.0.23:8080",
+            "stored without the default port");
+
+    Require(ParseAllowEntry(L"192.168.0.23") == Ipv4Range{0xC0A80017u, 32} &&
+                ParseAllowEntry(L"192.168.0.57/24") == Ipv4Range{0xC0A80000u, 24} &&
+                ParseAllowEntry(L"192.168.0.0/16") == Ipv4Range{0xC0A80000u, 16} &&
+                ParseAllowEntry(L"172.20.0.0/12") == Ipv4Range{0xAC100000u, 12} &&
+                ParseAllowEntry(L"10.9.8.7/8") == Ipv4Range{0x0A000000u, 8},
+            "an address, or a range written from any address in it");
+    for (const wchar_t* bad :
+         {L"192.168.0.0/15", L"172.16.0.0/11", L"10.0.0.0/7", L"0.0.0.0/0", L"8.8.8.8",
+          L"8.8.8.0/24", L"127.0.0.1", L"192.168.0.1/33", L"192.168.0.1/", L"/24",
+          L"192.168.0.1/024", L"192.168.0.1/2x", L"192.168.0.1/24/1", L"gtg-box"}) {
+        Require(!ParseAllowEntry(bad), "not an allow entry: " + Narrow(bad));
+    }
+    const AllowList list =
+        ParseAllowList(L" 192.168.0.23, 192.168.0.0/24;10.1.2.3\r\n192.168.0.23\t192.168.0.9/24");
+    Require(list.refused.empty() && list.ranges.size() == 3 &&
+                list.ranges[0] == Ipv4Range{0xC0A80017u, 32} &&
+                list.ranges[1] == Ipv4Range{0xC0A80000u, 24} &&
+                list.ranges[2] == Ipv4Range{0x0A010203u, 32},
+            "separators of every kind; a repeated entry kept once");
+    Require(FormatAllowList(list.ranges) == L"192.168.0.23, 192.168.0.0/24, 10.1.2.3",
+            "formatted for the dialog and the journal");
+    const AllowList mixed = ParseAllowList(L"192.168.0.23 8.8.8.8 example 10.0.0.1");
+    Require(mixed.refused == L"8.8.8.8" && mixed.ranges.size() == 2,
+            "the first entry that cannot be used is named");
+    Require(ParseAllowList(L"  ,; ").ranges.empty() && ParseAllowList(L"").refused.empty(),
+            "an empty list is nobody, not an error");
+    Require(Allows(list.ranges, 0xC0A800FEu) && Allows(list.ranges, 0x0A010203u) &&
+                !Allows(list.ranges, 0xC0A80100u) && !Allows(list.ranges, 0x0A010204u) &&
+                !Allows({}, 0xC0A80017u),
+            "inside a range or the address itself; an empty list allows nobody");
+}
+
+// A GTG at an address as an update source: plain http to that address only,
+// always a pin, never an older version.
+void TestHostSourceKind() {
+    const UpdateSource host = SourceOf(L"http://192.168.0.23", L"GpuThermalGuard/1.3.4");
+    Require(host.kind == UpdateSource::Kind::Host &&
+                host.location == L"http://192.168.0.23:29481" &&
+                host.policy.http_host == L"192.168.0.23" && host.policy.http_port == 29481 &&
+                host.policy.hosts.empty() && !host.policy.loopback_http &&
+                host.agent == L"GpuThermalGuard/1.3.4",
+            "an address set: that GTG");
+    Require(ManifestUrl(host) == L"http://192.168.0.23:29481/gtg-update.json" &&
+                ReleaseFileUrl(host, Version{1, 3, 4}, "GpuThermalGuard.exe") ==
+                    L"http://192.168.0.23:29481/GpuThermalGuard.exe",
+            "the manifest and the files flat under the address");
+    Require(Describe(host).find(L"192.168.0.23:29481") != std::wstring::npos,
+            "described with its address");
+    Require(SourceOf(L"http://10.0.0.5:8080/", L"x").location == L"http://10.0.0.5:8080",
+            "a port of its own");
+    Require(CheckIntervalMs(UpdateSource::Kind::Host) == 15 * 60'000 &&
+                NextCheckMs(UpdateSource::Kind::Host, true) == 15 * 60'000,
+            "read every 15 minutes, as a folder");
+
+    const std::optional<Digest> configured = ParseDigest(Hex64('A'));
+    Require(PinInEffect(configured, UpdateSource::Kind::Host) == configured &&
+                PinInEffect(std::nullopt, UpdateSource::Kind::Host) == kPublicReleaseSigner,
+            "the pin set, else the public releases' own: never none");
+    Require(RefusesOlder(UpdateSource::Kind::Host) && !RefusesOlder(UpdateSource::Kind::Folder) &&
+                !RefusesOlder(UpdateSource::Kind::Releases),
+            "only a GTG at an address refuses an older version");
+
+    const auto allowed = [&](const wchar_t* text) {
+        const auto parsed = ParseHttpUrl(text);
+        return parsed && Allowed(*parsed, host.policy);
+    };
+    Require(allowed(L"http://192.168.0.23:29481/gtg-update.json"), "that address and port");
+    Require(!allowed(L"http://192.168.0.24:29481/x") && !allowed(L"http://192.168.0.23:29482/x") &&
+                !allowed(L"http://192.168.0.23/x") && !allowed(L"https://192.168.0.23:29481/x") &&
+                !allowed(L"https://github.com/x") && !allowed(L"http://127.0.0.1:29481/x"),
+            "nothing else: another address, another port, https, GitHub");
+
+    Require(IsConfigurableSource(L"http://192.168.0.23") &&
+                IsConfigurableSource(L"\\\\server\\share") &&
+                !IsConfigurableSource(L"http://8.8.8.8") &&
+                !IsConfigurableSource(L"http://gtg-box") && !IsConfigurableSource(L"K:\\GTG"),
+            "what may be stored as a source");
+    const StoredSource stored = ClassifySource(true, std::wstring(L"http://192.168.0.23"));
+    Require(!stored.invalid && stored.source == L"http://192.168.0.23", "a stored address");
+    const StoredSource name = ClassifySource(true, std::wstring(L"http://gtg-box"));
+    Require(name.invalid && name.source.empty() && name.text == L"http://gtg-box",
+            "a name is not an address: invalid, kept to correct");
+
+    // Never older: not as an update, not as a reinstall, not forced from Hosts.
+    Sha256 sha;
+    const Manifest manifest = *ParseManifest(ManifestText{}.Text(sha), sha).manifest;
+    const ManifestVariant& variant = manifest.variants[0];
+    Running running;
+    running.version = {1, 3, 0};
+    running.build = *ParseDigest(Hex64('9'));
+    const Decision older = Decide(running, manifest, variant, true);
+    Require(older.older_refused && !OffersUpdate(older) && !OffersReinstall(older),
+            "an older version from a GTG address: nothing");
+    Require(!Decide(running, manifest, variant).older_refused &&
+                OffersReinstall(Decide(running, manifest, variant)),
+            "from any other source, still a reinstall");
+    hosts::Trigger trigger;
+    trigger.release = manifest.release;
+    trigger.force = true;
+    Require(DecideTrigger(trigger, manifest.release, older) == hosts::Answer::NotNewer,
+            "not even a forced request from Hosts");
+    running.version = {1, 2, 1};
+    running.linked_unix_ms = manifest.published_unix_ms;
+    const Decision same_version = Decide(running, manifest, variant, true);
+    Require(!same_version.older_refused && OffersReinstall(same_version),
+            "the same version is not older: it may be reinstalled");
+    running.version = {1, 2, 0};
+    const Decision newer = Decide(running, manifest, variant, true);
+    Require(!newer.older_refused && OffersUpdate(newer), "a newer version is an update");
+}
+
+void TestServeRequest() {
+    const auto parse = [](const std::string& text, const bool overlay = true,
+                          const bool agent = true) {
+        return ParseServeRequest(text, overlay, agent);
+    };
+    using S = ServeRequest::Status;
+    Require(parse("GET /gtg-update.json HTTP/1.1\r\nHost: x\r\n").status == S::Incomplete &&
+                parse("").status == S::Incomplete,
+            "no empty line yet");
+    const ServeRequest manifest =
+        parse("GET /gtg-update.json HTTP/1.1\r\nHost: 192.168.0.23:29481\r\nUser-Agent: G\r\n\r\n");
+    Require(manifest.status == S::Ok && manifest.item == ServedItem::Manifest, "the manifest");
+    Require(parse("GET /GpuThermalGuard.exe HTTP/1.0\r\n\r\n").item == ServedItem::Executable &&
+                parse("GET /gtg_overlay.dll HTTP/1.1\r\n\r\n").item == ServedItem::Overlay,
+            "the executable and the overlay");
+    Require(parse("GET /gtg_overlay.dll HTTP/1.1\r\n\r\n", false).status == S::NotFound,
+            "no overlay where the install has none");
+    Require(parse("GET /gtg-mcp.exe HTTP/1.1\r\n\r\n").item == ServedItem::Agent,
+            "the program agents start");
+    Require(parse("GET /gtg-mcp.exe HTTP/1.1\r\n\r\n", true, false).status == S::NotFound,
+            "and none where the install has none");
+    for (const char* other :
+         {"GET / HTTP/1.1\r\n\r\n", "GET /gtg-update.json?x=1 HTTP/1.1\r\n\r\n",
+          "GET /../GpuThermalGuard.exe HTTP/1.1\r\n\r\n",
+          "GET /gputhermalguard.exe HTTP/1.1\r\n\r\n",
+          "GET http://192.168.0.23/gtg-update.json HTTP/1.1\r\n\r\n",
+          "GET /GpuThermalGuard.exe/ HTTP/1.1\r\n\r\n", "GET /apply-update.ps1 HTTP/1.1\r\n\r\n",
+          "GET /%2e%2e/x HTTP/1.1\r\n\r\n"}) {
+        Require(parse(other).status == S::NotFound, std::string("not served: ") + other);
+    }
+    for (const char* method :
+         {"HEAD /gtg-update.json HTTP/1.1\r\n\r\n", "POST /gtg-update.json HTTP/1.1\r\n\r\n",
+          "get /gtg-update.json HTTP/1.1\r\n\r\n", "PUT /GpuThermalGuard.exe HTTP/1.1\r\n\r\n"}) {
+        Require(parse(method).status == S::MethodNotAllowed, std::string("GET only: ") + method);
+    }
+    for (const char* bad :
+         {"GET /gtg-update.json HTTP/2\r\n\r\n", "GET /gtg-update.json\r\n\r\n",
+          "GET  /gtg-update.json HTTP/1.1\r\n\r\n", "GET /gtg-update.json HTTP/1.1 x\r\n\r\n",
+          " GET /gtg-update.json HTTP/1.1\r\n\r\n", "\r\n\r\n"}) {
+        Require(parse(bad).status == S::BadRequest, std::string("malformed: ") + bad);
+    }
+    const std::string padded = "GET /gtg-update.json HTTP/1.1\r\nX: " + std::string(5000, 'a');
+    Require(parse(padded).status == S::TooLarge, "no end within 4 KiB");
+    const std::string late =
+        "GET /gtg-update.json HTTP/1.1\r\nX: " + std::string(4100, 'a') + "\r\n\r\n";
+    Require(parse(late).status == S::TooLarge, "an end past 4 KiB is too late");
+
+    const std::string head = ResponseHead(200, 1234, "application/json");
+    Require(head.starts_with("HTTP/1.1 200 OK\r\n") &&
+                head.find("Content-Length: 1234\r\n") != std::string::npos &&
+                head.find("Connection: close\r\n") != std::string::npos &&
+                head.ends_with("\r\n\r\n"),
+            "a response that closes its connection");
+    Require(ResponseHead(405, 0, {}).find("Allow: GET\r\n") != std::string::npos,
+            "405 names the one method");
+}
+
+// The manifest a GTG serves is one the updater's own reader accepts, with the
+// release identity the publish script would compute.
+void TestServedManifest() {
+    Require(FormatUtcMs(0) == "1970-01-01T00:00:00.000Z", "the epoch");
+    for (const std::int64_t ms : {std::int64_t{1}, std::int64_t{999}, std::int64_t{1765238400123},
+                                  std::int64_t{4102444799999}}) {
+        Require(ParseUtcMs(FormatUtcMs(ms)) == std::optional<std::int64_t>(ms),
+                "read back exactly: " + FormatUtcMs(ms));
+    }
+    const Sha256 sha;
+    ServedBuild build;
+    build.version = {1, 3, 4};
+    build.linked_unix_ms = 1765238400123;
+    build.executable = {kExecutableName, {}, 2340120, *ParseDigest(Hex64('A'))};
+    build.overlay = ServedFile{kOverlayName, {}, 879896, *ParseDigest(Hex64('B'))};
+    const auto text = ServedManifest(build, sha);
+    Require(text.has_value(), "written");
+    const ManifestResult parsed = ParseManifest(*text, sha);
+    Require(parsed.manifest.has_value(), "accepted by the reader: " + parsed.error);
+    const Manifest& manifest = *parsed.manifest;
+    Require(manifest.version == Version{1, 3, 4} && manifest.entry == "GpuThermalGuard.exe" &&
+                manifest.published_unix_ms == build.linked_unix_ms && manifest.notes.empty() &&
+                manifest.variants.size() == 2,
+            "version, entry, the link time as published, no notes");
+    const ManifestVariant* overlay = manifest.Find("overlay");
+    const ManifestVariant* plain = manifest.Find("no-overlay");
+    Require(overlay && plain && overlay->build == build.executable.sha256 &&
+                plain->build == build.executable.sha256 && overlay->dir.empty() &&
+                overlay->files.size() == 2 && plain->files.size() == 1 &&
+                overlay->Find("gtg_overlay.dll") &&
+                overlay->Find("gtg_overlay.dll")->size == 879896 &&
+                plain->Find("GpuThermalGuard.exe")->sha256 == build.executable.sha256,
+            "both variants, flat, the same executable");
+    Require(manifest.release == ReleaseOf(manifest.variants, sha), "the release identity");
+
+    build.agent = ServedFile{kAgentName, {}, 663040, *ParseDigest(Hex64('C'))};
+    const ManifestResult with_agent = ParseManifest(*ServedManifest(build, sha), sha);
+    Require(with_agent.manifest && with_agent.manifest->Find("overlay")->files.size() == 3 &&
+                with_agent.manifest->Find("no-overlay")->files.size() == 2 &&
+                with_agent.manifest->Find("no-overlay")->Find("gtg-mcp.exe")->size == 663040,
+            "gtg-mcp.exe is in both variants: " + with_agent.error);
+    build.agent.reset();
+
+    build.overlay.reset();
+    const ManifestResult alone = ParseManifest(*ServedManifest(build, sha), sha);
+    Require(alone.manifest && alone.manifest->variants.size() == 1 &&
+                alone.manifest->Find("no-overlay") && !alone.manifest->Find("overlay"),
+            "without the DLL: no overlay variant");
+    Require(alone.manifest->release != manifest.release, "and another release");
+}
+
+// A raw request to a local port: what came back, and how long the server took
+// to close.
+struct RawReply {
+    std::string bytes;
+    bool closed{};
+    std::uint64_t elapsed_ms{};
+};
+
+RawReply RawRequest(const std::uint16_t port, const std::string& request, const int wait_ms) {
+    RawReply reply;
+    const SOCKET socket_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    DWORD timeout = static_cast<DWORD>(wait_ms);
+    (void)setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
+                     sizeof(timeout));
+    const std::uint64_t start = GetTickCount64();
+    if (connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        closesocket(socket_);
+        return reply;
+    }
+    if (!request.empty()) (void)send(socket_, request.data(), static_cast<int>(request.size()), 0);
+    char buffer[4096];
+    for (;;) {
+        const int got = recv(socket_, buffer, sizeof(buffer), 0);
+        if (got > 0) {
+            reply.bytes.append(buffer, static_cast<std::size_t>(got));
+            continue;
+        }
+        reply.closed = got == 0 || WSAGetLastError() == WSAECONNRESET;
+        break;
+    }
+    reply.elapsed_ms = GetTickCount64() - start;
+    closesocket(socket_);
+    return reply;
+}
+
+UpdateServer::Status WaitServing(const UpdateServer& server) {
+    UpdateServer::Status status;
+    for (int i = 0; i < 100; ++i) {
+        status = server.Read();
+        if (status.state != UpdateServer::Status::State::Starting) break;
+        Sleep(50);
+    }
+    return status;
+}
+
+// The real server on 127.0.0.1, read by the real updater: the manifest and the
+// files, the refusals, the deadlines and the stop.
+void TestServeLoopback() {
+    WSADATA wsa{};
+    Require(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "Winsock for the raw requests");
+    const Sha256 sha;
+    TempFolder temp(L"serve");
+    // Named otherwise on disk: served as GpuThermalGuard.exe all the same.
+    const std::filesystem::path exe = temp.Path() / "gtg-renamed.exe";
+    const std::filesystem::path dll = temp.Path() / "gtg_overlay.dll";
+    std::string exe_bytes = "MZ stand-in executable ";
+    exe_bytes += std::string(300'000, 'e');
+    const std::string dll_bytes(90'000, 'd');
+    Put(exe, exe_bytes);
+    Put(dll, dll_bytes);
+    const std::string agent_bytes(50'000, 'm');
+    Put(temp.Path() / "gtg-mcp.exe", agent_bytes);
+
+    UpdateServer server;
+    UpdateServer::Config config;
+    config.port = 0;
+    config.allow = {Ipv4Range{0x7F000001u, 32}};
+    config.executable = exe;
+    config.version = {1, 3, 4};
+    config.linked_unix_ms = 1765238400123;
+    config.loopback_only = true;
+    server.Start(config);
+    const UpdateServer::Status serving = WaitServing(server);
+    Require(serving.state == UpdateServer::Status::State::Serving && serving.port != 0,
+            "serving: " + Narrow(serving.problem));
+
+    UpdateSource source = HostSource({0xC0A80017u, serving.port}, L"GpuThermalGuard/test");
+    source.location = std::format(L"http://127.0.0.1:{}", serving.port);
+    source.policy.http_host = L"127.0.0.1";
+    const SourceManifest loaded = ReadManifest(source, sha);
+    Require(loaded.manifest && loaded.manifest->version == Version{1, 3, 4} &&
+                loaded.manifest->published_unix_ms == config.linked_unix_ms,
+            "the manifest from the server: " + Narrow(loaded.problem) + " " + loaded.detail);
+    const Manifest& manifest = *loaded.manifest;
+    const ManifestVariant& overlay = *manifest.Find("overlay");
+    Require(overlay.build == *sha.Of(exe_bytes), "the build is the running executable's hash");
+    TempFolder work(L"serve-work");
+    const StageResult staged = Stage(source, manifest, overlay, work.Path(), sha);
+    Require(staged.Ok() && staged.files.size() == 3 && Get(staged.files[0].path) == exe_bytes &&
+                Get(staged.files[1].path) == dll_bytes &&
+                Get(staged.files[2].path) == agent_bytes &&
+                staged.files[0].path.filename() == "GpuThermalGuard.exe",
+            "staged from the server: " + Narrow(staged.problem));
+    const StageResult plain =
+        Stage(source, manifest, *manifest.Find("no-overlay"), work.Path(), sha);
+    Require(plain.Ok() && plain.files.size() == 2, "the no-overlay variant: without the DLL");
+    Require(server.Read().served >= 4, "each answer counted");
+
+    // A byte changed in place after serving started: the receiver's hash
+    // check refuses it. A different size: the server refuses to send it.
+    std::string changed = dll_bytes;
+    changed[100] = 'x';
+    Put(dll, changed);
+    Require(!Stage(source, manifest, overlay, work.Path(), sha).Ok(),
+            "a changed byte is refused by its hash");
+    Put(dll, dll_bytes + "longer");
+    Require(!Stage(source, manifest, overlay, work.Path(), sha).Ok(),
+            "a file of another size is not sent");
+    Require(RawRequest(serving.port, "GET /gtg_overlay.dll HTTP/1.1\r\n\r\n", 3'000)
+                .bytes.starts_with("HTTP/1.1 503"),
+            "503 for a file that changed");
+    Put(dll, dll_bytes);
+    Require(Stage(source, manifest, overlay, work.Path(), sha).Ok(), "and it works again");
+
+    Require(RawRequest(serving.port, "POST /gtg-update.json HTTP/1.1\r\n\r\n", 3'000)
+                .bytes.starts_with("HTTP/1.1 405"),
+            "405 for another method");
+    Require(RawRequest(serving.port, "GET /apply-update.ps1 HTTP/1.1\r\n\r\n", 3'000)
+                .bytes.starts_with("HTTP/1.1 404"),
+            "404 for anything else");
+    Require(RawRequest(serving.port, std::string(kMaxRequestBytes + 10, 'a'), 3'000)
+                .bytes.starts_with("HTTP/1.1 431"),
+            "431 for a request past 4 KiB");
+
+    // One that sends nothing is let go after the request deadline, and the
+    // next machine is served after it.
+    const RawReply silent = RawRequest(serving.port, {}, 9'000);
+    Require(silent.closed && silent.bytes.empty() && silent.elapsed_ms >= kRequestMs - 500 &&
+                silent.elapsed_ms < kRequestMs + 2'000,
+            std::format("a silent connection is closed after {} ms", silent.elapsed_ms));
+    Require(ReadManifest(source, sha).manifest.has_value(), "then the next one is served");
+
+    // Never followed: a GTG at an address that redirects.
+    std::wstring unused;
+    const auto served = ReadServedBuild(exe, config.version, config.linked_unix_ms, sha, unused);
+    Require(served.has_value(), "the build reads");
+    LoopbackHttp redirecting;
+    redirecting.Set("/gtg-update.json", {302, "/elsewhere", {}, {}});
+    redirecting.Set("/elsewhere", {200, {}, *ServedManifest(*served, sha), {}});
+    UpdateSource redirected = source;
+    const std::string redirect_base = redirecting.Base();
+    redirected.location = std::wstring(redirect_base.begin(), redirect_base.end());
+    redirected.policy.http_port =
+        static_cast<std::uint16_t>(std::stoi(redirect_base.substr(redirect_base.rfind(':') + 1)));
+    Require(FetchBounded(ManifestUrl(redirected), kMaxManifestBytes, redirected.policy,
+                         redirected.agent)
+                    .status == FetchResult::Status::Refused,
+            "a redirect from a GTG address is refused");
+
+    // Another address on the same port, or a second server: refused.
+    UpdateServer second;
+    UpdateServer::Config same_port = config;
+    same_port.port = serving.port;
+    second.Start(same_port);
+    const UpdateServer::Status taken = WaitServing(second);
+    Require(taken.state == UpdateServer::Status::State::Failed && !taken.problem.empty(),
+            "a port in use: not serving, and why");
+    second.Stop();
+
+    const std::uint64_t before_stop = GetTickCount64();
+    server.Stop();
+    const std::uint64_t stop_ms = GetTickCount64() - before_stop;
+    Require(stop_ms <= kServerStopWaitMs,
+            std::format("stopped within {} ms (took {} ms)", kServerStopWaitMs, stop_ms));
+    Require(
+        server.Read().state == UpdateServer::Status::State::Off &&
+            RawRequest(serving.port, "GET /gtg-update.json HTTP/1.1\r\n\r\n", 1'000).bytes.empty(),
+        "nothing listens after the stop");
+
+    // Not on the allow list: closed before a byte is read, nothing served.
+    UpdateServer guarded;
+    UpdateServer::Config others = config;
+    others.allow = {Ipv4Range{0xC0A80000u, 24}};
+    guarded.Start(others);
+    const UpdateServer::Status guarding = WaitServing(guarded);
+    Require(guarding.state == UpdateServer::Status::State::Serving, "the guarded server runs");
+    UpdateSource refused = source;
+    refused.location = std::format(L"http://127.0.0.1:{}", guarding.port);
+    refused.policy.http_port = guarding.port;
+    Require(!ReadManifest(refused, sha).manifest &&
+                RawRequest(guarding.port, "GET /gtg-update.json HTTP/1.1\r\n\r\n", 3'000)
+                    .bytes.empty() &&
+                guarded.Read().served == 0,
+            "an address not on the allow list gets nothing");
+    guarded.Stop();
+
+    // An executable that cannot be read: not serving, and why.
+    UpdateServer missing;
+    UpdateServer::Config gone = config;
+    gone.executable = temp.Path() / "absent.exe";
+    missing.Start(gone);
+    const UpdateServer::Status absent = WaitServing(missing);
+    Require(absent.state == UpdateServer::Status::State::Failed && !absent.problem.empty(),
+            "nothing to serve: failed with a reason");
+    missing.Stop();
+    WSACleanup();
 }
 
 void TestWorkFolder() {
@@ -1591,6 +2071,315 @@ void TestHostsUpdates() {
 
 // The link carries the two update bodies as they were sealed, both ways, and
 // keeps showing the state beside them.
+// Gives a thread up to 5 s to make `done` true.
+bool Eventually(const std::function<bool()>& done) {
+    for (int i = 0; i < 500; ++i) {
+        if (done()) return true;
+        Sleep(10);
+    }
+    return done();
+}
+
+// Closes what a test opened, the write end of a pipe first, so a thread still
+// blocked reading the other end is let go even when an assertion fails.
+struct Handles {
+    std::vector<HANDLE> held;
+
+    ~Handles() {
+        for (const HANDLE handle : held)
+            if (handle != nullptr) CloseHandle(handle);
+    }
+};
+
+// A background step past its limit is left behind: a read blocked in the
+// kernel is cancelled, a wait nothing can cancel is not waited for, no step
+// starts until the one left behind has ended, and its result never reaches
+// the next step.
+void TestStepWorker() {
+    {
+        Worker<int> worker;
+        Require(worker.Launch([] { return 7; }, true, 1'000, 60'000), "a step starts");
+        std::optional<int> result;
+        Require(Eventually([&] { return (result = worker.Take()).has_value(); }) && *result == 7,
+                "its result is taken");
+        Require(!worker.LeaveIfOverdue(10'000'000), "a step already taken is never left behind");
+    }
+    {
+        Worker<int> worker;
+        Require(worker.Launch([]() -> int { throw std::runtime_error("refused"); }, false, 0, 0),
+                "a step that throws");
+        std::optional<int> result;
+        Require(Eventually([&] { return (result = worker.Take()).has_value(); }) && *result == 0,
+                "hands back the default result");
+    }
+    {
+        Worker<int> worker;
+        Require(worker.Launch([] { return 5; }, false, 1'000, 1'000), "a quick step with a limit");
+        Sleep(300);
+        Require(!worker.LeaveIfOverdue(10'000), "finished as its limit passed: not left behind");
+        const std::optional<int> result = worker.Take();
+        Require(result && *result == 5, "but taken");
+    }
+
+    // A paired host's request starts its staging in the middle of the tray's
+    // tick, after the tick read its clock: that reading is not past the limit.
+    {
+        Handles handles;
+        const HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        handles.held = {release};
+        Worker<int> worker;
+        Require(worker.Launch(
+                    [release] {
+                        WaitForSingleObject(release, INFINITE);
+                        return 6;
+                    },
+                    true, 5'000, 360'000),
+                "a step started after the tick read its clock");
+        Require(!worker.LeaveIfOverdue(4'984),
+                "a clock read before the step started is not past its limit");
+        Require(!worker.LeaveIfOverdue(5'000 + 359'999), "nor is one before its limit");
+        SetEvent(release);
+        std::optional<int> result;
+        Require(Eventually([&] { return (result = worker.Take()).has_value(); }) && *result == 6,
+                "it finishes and its result is taken");
+    }
+
+    // Blocked in a synchronous read, as a read of a stalled share is.
+    {
+        Handles handles;
+        HANDLE read = nullptr;
+        HANDLE write = nullptr;
+        Require(CreatePipe(&read, &write, nullptr, 0) != FALSE, "a pipe");
+        const HANDLE entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        handles.held = {write, read, entered};
+        Worker<int> worker;
+        Require(worker.Launch(
+                    [read, entered] {
+                        char byte = 0;
+                        DWORD got = 0;
+                        SetEvent(entered);
+                        const BOOL ok = ReadFile(read, &byte, 1, &got, nullptr);
+                        return ok ? 1 : static_cast<int>(GetLastError());
+                    },
+                    true, 1'000, 120'000),
+                "a step that blocks in a read");
+        Require(WaitForSingleObject(entered, 5'000) == WAIT_OBJECT_0, "it starts its read");
+        // Inside ReadFile by now.
+        Sleep(200);
+        Require(!worker.LeaveIfOverdue(1'000 + 119'999), "not left behind before its limit");
+        Require(!worker.Take(), "no result while it is blocked");
+        const auto left = worker.LeaveIfOverdue(1'000 + 120'000);
+        Require(left && left->cancelled, "at its limit it is left behind, its read cancelled");
+        Require(Eventually([&] { return worker.ReapBehind(); }), "the cancelled read ends it");
+        Require(!worker.Take(), "and what it returned is not handed on");
+        Require(worker.Launch([] { return 8; }, true, 200'000, 120'000), "the next step starts");
+        std::optional<int> result;
+        Require(Eventually([&] { return (result = worker.Take()).has_value(); }) && *result == 8,
+                "with its own result");
+    }
+
+    // Blocked where nothing can cancel it.
+    {
+        Handles handles;
+        const HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        handles.held = {release};
+        Worker<int> worker;
+        Require(worker.Launch(
+                    [release] {
+                        WaitForSingleObject(release, INFINITE);
+                        return 7;
+                    },
+                    true, 1'000, 120'000),
+                "a step that waits");
+        Sleep(100);
+        const auto left = worker.LeaveIfOverdue(121'000);
+        Require(left && !left->cancelled && left->error == ERROR_NOT_FOUND,
+                "left behind, with nothing to cancel");
+        Require(worker.BehindRunning() && !worker.ReapBehind(), "it is still running");
+        Require(!worker.Launch([] { return 8; }, true, 122'000, 120'000),
+                "no step starts while it runs");
+        SetEvent(release);
+        Require(Eventually([&] { return worker.ReapBehind(); }), "once released it ends");
+        Require(!worker.ReapBehind() && !worker.BehindRunning(), "and is reaped once");
+        Require(!worker.Take(), "its result is never handed on");
+        Require(worker.Launch([] { return 8; }, true, 200'000, 120'000),
+                "then the next one starts");
+        std::optional<int> result;
+        Require(Eventually([&] { return (result = worker.Take()).has_value(); }) && *result == 8,
+                "and hands back its own result, not the one left behind");
+    }
+
+    // Finishing: the running step's result if it has one in time, and no wait
+    // for a step left behind.
+    {
+        Worker<int> worker;
+        Require(worker.Launch([] { return 9; }, false, 1'000, 0), "a step");
+        const std::optional<int> last = worker.Finish(2'000);
+        Require(last && *last == 9, "its result comes back when finishing");
+    }
+    {
+        Handles handles;
+        const HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        handles.held = {release};
+        auto worker = std::make_unique<Worker<int>>();
+        Require(worker->Launch(
+                    [release] {
+                        WaitForSingleObject(release, INFINITE);
+                        return 7;
+                    },
+                    true, 1'000, 1'000),
+                "a step that waits");
+        Sleep(100);
+        Require(worker->LeaveIfOverdue(2'000).has_value(), "left behind");
+        Require(worker->Launch(
+                    [release] {
+                        WaitForSingleObject(release, INFINITE);
+                        return 6;
+                    },
+                    true, 3'000, 0) == false,
+                "nothing else starts");
+        const ULONGLONG before = GetTickCount64();
+        Require(!worker->Finish(2'000), "finishing: nothing to hand back");
+        worker.reset();
+        Require(GetTickCount64() - before < 1'000, "and no wait for the step left behind");
+        SetEvent(release);
+        Sleep(100);
+    }
+}
+
+void TestReadLimits() {
+    using Kind = UpdateSource::Kind;
+    constexpr std::uint64_t kDeadline = 10 * 60'000;
+    Require(ReadLimitMs(Kind::Folder, kDeadline, 1) == 2 * 60'000,
+            "a check of a folder: two minutes");
+    Require(ReadLimitMs(Kind::Folder, kDeadline, 3) == 6 * 60'000,
+            "staging from a folder: two minutes a read");
+    Require(ReadLimitMs(Kind::Folder, 0, 0) == 2 * 60'000, "never zero, which would be no limit");
+    Require(ReadLimitMs(Kind::Releases, kDeadline, 1) > kDeadline + 30'000 &&
+                ReadLimitMs(Kind::Host, kDeadline, 1) > kDeadline + 30'000,
+            "an HTTP read is given past its own deadline and one more step");
+    Require(ReadLimitMs(Kind::Host, kDeadline, 3) == 3 * ReadLimitMs(Kind::Host, kDeadline, 1),
+            "and each read that much");
+    Require(ReadLimitMs(Kind::Folder, kDeadline, 1) < kFolderCheckIntervalMs,
+            "a stalled check of a folder fails before the next one is due");
+    Require(ReleasesSource(L"t").policy.deadline_ms == kDeadline &&
+                FolderSource(L"\\\\server\\share").kind == Kind::Folder,
+            "the deadline the sources carry");
+}
+
+// "Update all" waits for a host that accepted only as long as its update
+// status shows progress: a host whose check never returns, as a 1.3.6 one
+// did, stops it instead of holding it for good.
+void TestRolloutStall() {
+    using hosts::Answer;
+    using hosts::Phase;
+    using Run = HostsUpdates::Run;
+    std::uint64_t next_id = 500;
+    SourceView source;
+    source.version = {1, 3, 8};
+    source.release[0] = 0xCD;
+    const auto status = [&](const Phase phase, const std::uint64_t trigger, const Answer answer) {
+        hosts::Status out = SampleStatus();
+        out.phase = phase;
+        out.source = hosts::SourceIs::Newer;
+        out.source_release = hosts::ShortOf(source.release);
+        out.trigger = trigger;
+        out.answer = answer;
+        return out;
+    };
+    const auto host = [](const std::uint64_t id, const hosts::Status& state) {
+        HostView view;
+        view.id = id;
+        view.name = L"h" + std::to_wstring(id);
+        view.online = true;
+        view.version = {1, 3, 6};
+        view.status = state;
+        return view;
+    };
+    // Starts "update all" over hosts 2 and 3; host 2 accepts in `phase`.
+    const auto accepted = [&](HostsUpdates& updates, std::vector<HostView>& table,
+                              const Phase phase, std::uint64_t& now) {
+        table = {host(2, status(Phase::Idle, 0, Answer::None)),
+                 host(3, status(Phase::Idle, 0, Answer::None))};
+        updates.Tick(now, table, source);
+        Require(updates.UpdateAll(now), "update all");
+        const auto outbox = updates.TakeOutbox();
+        Require(outbox.size() == 1 && outbox[0].first == 2, "host 2 is asked first");
+        table[0].status = status(phase, hosts::ReadTrigger(outbox[0].second)->id, Answer::Accepted);
+        updates.Tick(now += 1'000, table, source);
+        Require(updates.Progress().run == Run::Running && updates.Progress().current == 2u,
+                "it accepted: update all waits");
+    };
+
+    {
+        HostsUpdates updates([&] { return next_id++; });
+        std::vector<HostView> table;
+        std::uint64_t now = 1'000;
+        accepted(updates, table, Phase::Checking, now);
+        updates.Tick(now + kRolloutStallMs - 1, table, source);
+        Require(updates.Progress().run == Run::Running,
+                "checking a little under 15 minutes: waits");
+        (void)updates.TakeJournal();
+        updates.Tick(now + kRolloutStallMs, table, source);
+        const HostsUpdates::Rollout& rollout = updates.Progress();
+        Require(rollout.run == Run::Stopped && rollout.stopped_stalled &&
+                    rollout.stalled_phase == Phase::Checking && rollout.stopped_at == 2u,
+                "checking for 15 minutes stops it, at that host");
+        Require(rollout.pending == std::vector<std::uint64_t>{3} && updates.TakeOutbox().empty(),
+                "the next host is not asked");
+        const auto journal = updates.TakeJournal();
+        const std::wstring_view expected = L"stopped at h2: checking for 15 minutes";
+        Require(journal.size() == 1 && journal[0].find(expected) != std::wstring::npos,
+                "and the journal says where and why");
+    }
+    {
+        HostsUpdates updates([&] { return next_id++; });
+        std::vector<HostView> table;
+        std::uint64_t now = 1'000;
+        accepted(updates, table, Phase::Checking, now);
+        updates.Tick(now += 10 * 60'000, table, source);
+        table[0].status->phase = Phase::Staging;
+        updates.Tick(now += 1, table, source);
+        updates.Tick(now + kRolloutStallMs - 1, table, source);
+        Require(updates.Progress().run == Run::Running,
+                "a new phase is progress: the clock starts again");
+        updates.Tick(now + kRolloutStallMs, table, source);
+        Require(updates.Progress().run == Run::Stopped &&
+                    updates.Progress().stalled_phase == Phase::Staging,
+                "then 15 minutes in that one stops it");
+    }
+    {
+        HostsUpdates updates([&] { return next_id++; });
+        std::vector<HostView> table;
+        std::uint64_t now = 1'000;
+        accepted(updates, table, Phase::Waiting, now);
+        updates.Tick(now + kRolloutStallMs, table, source);
+        Require(updates.Progress().run == Run::Running,
+                "waiting for a safe moment is not cut short at 15 minutes");
+        updates.Tick(now + kTriggerWaitMs, table, source);
+        Require(updates.Progress().run == Run::Running,
+                "nor at the host's own limit, whose answer is still to come");
+        updates.Tick(now + RolloutStallMs(Phase::Waiting), table, source);
+        Require(updates.Progress().run == Run::Stopped &&
+                    updates.Progress().stalled_phase == Phase::Waiting,
+                "but a host that never gives that answer stops it too");
+    }
+    {
+        HostsUpdates updates([&] { return next_id++; });
+        std::vector<HostView> table;
+        std::uint64_t now = 1'000;
+        accepted(updates, table, Phase::Checking, now);
+        updates.Tick(now += 14 * 60'000, table, source);
+        table[0].online = false;
+        updates.Tick(now += 1'000, table, source);
+        table[0].online = true;
+        updates.Tick(now += 1'000, table, source);
+        updates.Tick(now + 14 * 60'000, table, source);
+        Require(updates.Progress().run == Run::Running,
+                "a host that restarted is timed afresh when it is back");
+    }
+}
+
 void TestLinkCarriesUpdates() {
     using namespace gtg::peer;
     const std::array<std::uint8_t, 4> loopback{127, 0, 0, 1};
@@ -1979,6 +2768,11 @@ int main(int argc, char** argv) {
         {"SourceKinds", TestSourceKinds},
         {"PinInEffect", TestPinInEffect},
         {"ReleasesLoopback", TestReleasesLoopback},
+        {"HostAddress", TestHostAddress},
+        {"HostSourceKind", TestHostSourceKind},
+        {"ServeRequest", TestServeRequest},
+        {"ServedManifest", TestServedManifest},
+        {"ServeLoopback", TestServeLoopback},
         {"ReadBounded", TestReadBounded},
         {"LoadAndStage", TestLoadAndStage},
         {"WorkFolder", TestWorkFolder},
@@ -1989,6 +2783,9 @@ int main(int argc, char** argv) {
         {"HostsWire", TestHostsWire},
         {"TriggerRules", TestTriggerRules},
         {"HostsUpdates", TestHostsUpdates},
+        {"StepWorker", TestStepWorker},
+        {"ReadLimits", TestReadLimits},
+        {"RolloutStall", TestRolloutStall},
         {"LinkCarriesUpdates", TestLinkCarriesUpdates},
         {"BadgeRule", TestBadgeRule},
         {"BadgePaint", TestBadgePaint},

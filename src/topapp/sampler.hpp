@@ -10,6 +10,11 @@
 
 #include "topapp/board.hpp"
 #include "topapp/details.hpp"
+#ifdef GTG_FEATURE_CKP
+#include <vector>
+
+#include "topapp/jobs.hpp"
+#endif
 
 namespace gtg::topapp {
 
@@ -18,6 +23,15 @@ namespace gtg::topapp {
 struct Result {
     std::array<std::optional<std::wstring>, kRecordCount> names;
     std::optional<Details> details;
+#ifdef GTG_FEATURE_CKP
+    // While jobs are set (SetJobs): per record in alert, the job that is
+    // dominant in it, by its key -- named by the rule that names apps, with
+    // the apps outside every job as its rivals.
+    std::array<std::optional<std::wstring>, kRecordCount> work;
+    // While jobs are set and Details is open: every job's figures, in the
+    // order they were set.
+    std::vector<JobFigures> jobs;
+#endif
 };
 
 // Finds the app behind each record in alert, on its own thread, and lists the
@@ -64,6 +78,15 @@ public:
     // the thread back to sleep.
     void SetDetails(bool open) noexcept;
 
+#ifdef GTG_FEATURE_CKP
+    // The live jobs to group processes by, replacing the previous ones; none
+    // stops the grouping. False, and nothing changed, when the thread holds
+    // them at this instant: the caller tries again on its next tick. Never
+    // waits. Jobs alone never wake the thread; they are measured on the
+    // sweeps the mask and Details already ask for.
+    [[nodiscard]] bool SetJobs(JobRoots jobs) noexcept;
+#endif
+
     // The language names should be read in first, as a Windows LANGID.
     void SetLanguage(std::uint16_t language) noexcept {
         language_.store(language, std::memory_order_relaxed);
@@ -85,6 +108,11 @@ private:
     std::atomic<std::uint16_t> language_{0x0409};
     mutable std::mutex published_mutex_;
     Result published_;
+#ifdef GTG_FEATURE_CKP
+    std::mutex jobs_mutex_;
+    JobRoots jobs_;
+    std::uint64_t jobs_generation_{};
+#endif
 };
 
 }  // namespace gtg::topapp

@@ -31,6 +31,7 @@ class Graphics;
 class RectF;
 }  // namespace Gdiplus
 
+#include "endtask/job.hpp"
 #include "sysmem/host_memory.hpp"
 #include "net/action.hpp"
 #include "net/history.hpp"
@@ -169,6 +170,7 @@ enum class CellAction {
     None,
     Reclaim,   // RAM: trim working sets, report what was freed
     Network,   // NET: measure the foreground program's path, report a verdict
+    End,       // Details: end the selected process, report what became of it
 };
 
 enum class OsdVisual {
@@ -220,9 +222,9 @@ public:
     [[nodiscard]] bool Collapsed() const noexcept { return collapsed_; }
 
     // The shape to restore at the next start: the compact one while Details
-    // has only borrowed the expanded shape from a compact cell.
+    // or the Host View has only borrowed the expanded shape from a compact cell.
     [[nodiscard]] bool CollapsedAtRest() const noexcept {
-        return collapsed_ || details_from_compact_;
+        return collapsed_ || details_from_compact_ || host_view_from_compact_;
     }
     // Set before Initialize, so the window is created at the size the reader
     // last left it rather than being resized in front of them. Persistence
@@ -416,8 +418,16 @@ public:
     // attempt found one, which sized the window for seven records while the
     // painter drew eight and put the last cell outside the window.
     [[nodiscard]] compact::Placement CurrentPlacement() const noexcept {
-        return compact::Resolve(layout_, ram_enabled_, fps_enabled_, net_enabled_, hosts_enabled_);
+        return compact::Resolve(layout_, ram_enabled_, fps_enabled_, net_enabled_, hosts_enabled_,
+                                unsourced_);
     }
+    // The records this machine has no source for. They are not placed, and the
+    // stored arrangement is left as it is.
+    void SetUnsourcedRecords(compact::RecordMask unsourced) noexcept;
+    // How opaque the background is, in percent (a step of
+    // settings::kOsdBackgroundOpacitySteps). Drawn at once, desktop and game.
+    void SetBackgroundOpacity(int percent) noexcept;
+    [[nodiscard]] int BackgroundOpacity() const noexcept { return background_opacity_; }
     void SetRamHistory(const sysmem::History* history) noexcept {
         ram_history_ = history;
         RequestRefresh();
@@ -444,6 +454,22 @@ public:
         return details_record_;
     }
 
+    // While the Host View is open, the paired host whose page it shows.
+    [[nodiscard]] std::optional<std::uint64_t> HostViewPeer() const noexcept {
+        return host_view_peer_;
+    }
+
+    // Details' selected process, while there is one: a click on a row selects
+    // the process it names for the sorted column, and the title's control
+    // then ends it -- armed by a first press, started by a second within
+    // endtask::kConfirmMs. The job runs on its own thread (endtask::Job) and
+    // outlives the indicator: leaving Details takes the indicator down and
+    // leaves the job to finish and be logged.
+    [[nodiscard]] std::optional<std::uint32_t> DetailsSelectedPid() const noexcept {
+        if (!details_selected_) return std::nullopt;
+        return details_selected_->pid;
+    }
+
     // The sampler's latest table, handed over on the UI tick. Ignored while
     // Details is closed.
     void SetTopAppDetails(const topapp::Details& details) noexcept;
@@ -452,6 +478,11 @@ public:
     // how each reads. The view is built on the UI thread from the link's table.
     void SetHostsEnabled(bool enabled) noexcept;
     void SetHosts(osd_hosts::View view) noexcept;
+#ifdef GTG_FEATURE_CKP
+    // cmdkeeper's live jobs, for the block under Details' rows, built on the
+    // UI thread from the watcher's last reading. Drawn only while Details is.
+    void SetWork(details::WorkView view) noexcept;
+#endif
     [[nodiscard]] POINT Position() const noexcept;
 
 private:
@@ -465,8 +496,11 @@ private:
     // the right cell, in that record's accent, with the timing reset. Written
     // once because the two actions differ only in what the worker does and
     // what the result says -- not in any of this. A slot below zero is Details'
-    // action control: the indicator stands over it instead of a cell.
-    [[nodiscard]] bool BeginAction(int slot, compact::Metric metric) noexcept;
+    // action control: the indicator stands over it instead of a cell. Its
+    // label is the record's, or `label` when one is given: the app being
+    // ended.
+    [[nodiscard]] bool BeginAction(int slot, compact::Metric metric,
+                                   std::wstring label = {}) noexcept;
     // An action running for Details rather than a cell, which leaving Details
     // ends. The turning O is neither: it is no action at all.
     [[nodiscard]] bool DetailsActionRunning() const noexcept {
@@ -474,6 +508,9 @@ private:
     }
     void BeginReclaim(int slot) noexcept;
     void BeginNetworkProbe(int slot) noexcept;
+    // Ends the selected process, with the indicator over Details' control.
+    void BeginEnd(endtask::Mode mode) noexcept;
+    void ApplyEndReport(const endtask::Report& report) noexcept;
     void EndAction() noexcept;
     [[nodiscard]] bool ToggleHit(POINT point) const noexcept;
     [[nodiscard]] bool LockHit(POINT point) const noexcept;
@@ -492,9 +529,46 @@ private:
     void LeaveDetails(bool draw) noexcept;
     // Drops Details' state and leaves the shape alone, for ToggleCollapsed.
     void ForgetDetails() noexcept;
+    // Drops the selection, its armed control and its Force offer.
+    void ClearDetailsSelection() noexcept;
+    // Drops a selection no listed row names any more: its process left the
+    // table, or the table moved on without it.
+    void ReconcileDetailsSelection() noexcept;
+    // The title control as it stands: the selection's or the column's.
+    [[nodiscard]] details::Action DetailsControl() const noexcept;
+    // A press on the title control: a column's action runs; End and Force
+    // arm on the first press and start on the second.
+    void PressDetailsControl() noexcept;
     // The listed row at a client point, or -1, and that row of the table.
     [[nodiscard]] int DetailsRowAt(POINT point) const noexcept;
     [[nodiscard]] const topapp::DetailsRow* ListedDetailsRow(int index) const noexcept;
+#ifdef GTG_FEATURE_CKP
+    // The listed line of the CKP block at `point`, or -1.
+    [[nodiscard]] int DetailsWorkLineAt(POINT point) const noexcept;
+#endif
+
+    // The Host View: one paired host's page, opened by a double-click on the
+    // Hosts record, on the host pressed or, off every host, on the first in
+    // alert. It lives in the expanded view as Details does, and the two never
+    // show together.
+    void OpenHostView(std::uint64_t peer) noexcept;
+    void OpenHostViewFromCompact(std::uint64_t peer) noexcept;
+    // Back to where it was opened from, drawing unless about to be hidden.
+    void LeaveHostView(bool draw) noexcept;
+    // Drops its state and leaves the shape alone.
+    void ForgetHostView() noexcept;
+    // The host the Hosts record shows at a client point of the expanded view
+    // or the compact cell, or the host the view opens on off every host.
+    [[nodiscard]] std::optional<std::uint64_t> HostViewPeerAt(POINT point) const;
+    [[nodiscard]] host_view::Hit HostViewHitAt(POINT point) const noexcept;
+
+    [[nodiscard]] bool ShowsHostView() const noexcept {
+#if GTG_OSD_CLICK_THROUGH
+        return false;
+#else
+        return !collapsed_ && host_view_peer_.has_value();
+#endif
+    }
 
     // Pointer input reaches the body only outside click-through builds, and
     // Details lives in the expanded view.
@@ -571,6 +645,11 @@ private:
     details::NameView details_view_{details::NameView::Name};
     // The listed row under the pointer, whose process the footer names, or -1.
     int details_hover_{-1};
+#ifdef GTG_FEATURE_CKP
+    // cmdkeeper's live jobs (SetWork), and the line under the pointer or -1.
+    details::WorkView work_;
+    int work_hover_{-1};
+#endif
     // Which columns the last table said this machine has, kept across
     // openings, and whether the column is still the one Details opened on:
     // only that one is turned from GPU to CPU (details::OpeningColumn).
@@ -580,6 +659,22 @@ private:
     // expanded shape is borrowed and goes back when Details closes.
     bool details_from_compact_{};
     compact::Gesture details_button_gesture_;
+    // The selected process (DetailsSelectedPid), followed by identity.
+    std::optional<details::Selection> details_selected_;
+    // What a press on a row would select, taken when it was pressed: the
+    // table can be replaced before the release.
+    std::optional<details::Selection> details_press_selection_;
+    // While End or Force is armed: the tick the arming lapses at.
+    std::uint64_t details_armed_until_{};
+    // The selection's app answered the polite request and stayed open, so
+    // the control offers Force.
+    bool details_force_offered_{};
+    // Ending a process, on its own thread; it outlives the indicator and is
+    // cancelled, never forced, when the overlay is destroyed.
+    endtask::Job end_job_;
+    // The process the running job is for, so its result is applied only to
+    // the selection it was started from.
+    std::optional<details::Selection> end_target_;
     compact::Gesture fold_gesture_;
     std::uint32_t top_app_alerts_{};
     // When the pointer was last over the window, and whether the header has
@@ -711,8 +806,17 @@ private:
                    std::uint64_t end, std::vector<AlertLabel>* deferred) const;
     // Details, under DrawSurface's header. `reading` is the sample the lanes
     // would show, for the record's own figure in the title.
+    // The Host View, under DrawSurface's header.
+    void DrawHostView(Gdiplus::Graphics& graphics, const Layout& layout) const;
     void DrawDetails(Gdiplus::Graphics& graphics, const Layout& layout,
                      const telemetry::Sample* reading) const;
+#ifdef GTG_FEATURE_CKP
+    // The CKP block under Details' rows, when it fits; the line the pointer
+    // is over, for the footer, or null.
+    const details::WorkLine* DrawWorkBlock(Gdiplus::Graphics& graphics, float s,
+                                           const details::Geometry& geometry, topapp::Column sort,
+                                           const topapp::Details* table) const;
+#endif
     // An app name over a curve: drawn now, or listed in `deferred` for the
     // desktop to draw over pixels it keeps.
     void FloatName(Gdiplus::Graphics& graphics, topapp::Record record, const Gdiplus::RectF& band,
@@ -744,6 +848,8 @@ private:
     // not a whole number of ticks is rounded up, which is how 33 ms became 47.
     static constexpr UINT_PTR kMarqueeTimerId = 4;
     static constexpr UINT kMarqueeIntervalMs = 93;
+    // Fires once when an armed End or Force lapses, to draw it disarmed.
+    static constexpr UINT_PTR kConfirmTimerId = 5;
     // Coarse on purpose: this poll only notices that the work finished and
     // that the floor elapsed. The animation runs on the indicator own timer.
     static constexpr UINT kActionPollIntervalMs = 50;
@@ -782,7 +888,16 @@ private:
     const net::History* net_history_{nullptr};
     bool net_enabled_{false};
     bool hosts_enabled_{false};
+    compact::RecordMask unsourced_{0};
+    int background_opacity_{compact::kOriginalOpacityPercent};
     osd_hosts::View hosts_;
+    // Open while set: the host whose page is shown. A host that is no longer
+    // paired gives way to the first one.
+    std::optional<std::uint64_t> host_view_peer_;
+    // Set while the Host View has borrowed the expanded shape from a cell.
+    bool host_view_from_compact_{};
+    compact::Gesture host_view_gesture_;
+    host_view::Hit host_view_pressed_{};
     bool fps_enabled_{false};
     fps::Snapshot fps_snapshot_{};
     topapp::Board top_apps_{};

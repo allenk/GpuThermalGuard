@@ -83,17 +83,19 @@ if ($ValidateOnly) {
 
 $mainExe = Join-Path $BuildDirectory 'GpuThermalGuard.exe'
 $overlayDll = Join-Path $BuildDirectory 'gtg_overlay.dll'
-foreach ($file in @($mainExe, $overlayDll)) {
+$agentExe = Join-Path $BuildDirectory 'gtg-mcp.exe'
+$binaries = @($mainExe, $overlayDll, $agentExe)
+foreach ($file in $binaries) {
     if (-not (Test-Path -LiteralPath $file)) { throw "Missing release binary: $file" }
 }
 
 # What the notes say about signing is checked against the files. Unless
-# -Unsigned, both carry the project's own certificate: the one GTG's updater
+# -Unsigned, all carry the project's own certificate: the one GTG's updater
 # requires of an update from GitHub.
 $signer = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
     (Join-Path $PSScriptRoot 'update/public-release-signer.cer'))
 if (-not $Unsigned) {
-    foreach ($file in @($mainExe, $overlayDll)) {
+    foreach ($file in $binaries) {
         $signature = Get-AuthenticodeSignature -LiteralPath $file
         if ($null -eq $signature.SignerCertificate -or
             $signature.SignerCertificate.Thumbprint -ne $signer.Thumbprint) {
@@ -109,13 +111,14 @@ New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 
 # Two packages around one EXE. The overlay is the DLL beside it: without the
 # DLL the EXE shows no overlay controls and registers no hotkey, so the same
-# binary is right for both. The read-only probe is a development tool and is
+# binary is right for both. gtg-mcp.exe is in both: GTG and it are of one
+# version, and it does nothing until the reader permits it. The read-only probe is a development tool and is
 # built from source, not shipped. Signing state is stated in the release notes, not
 # in the file names, so a later signed build keeps the same names.
 $documents = @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README.zh-TW.md')
 $packages = @(
-    @{ Stem = "GpuThermalGuard-$version-windows-x64";            Files = @($mainExe, $overlayDll) },
-    @{ Stem = "GpuThermalGuard-$version-no-overlay-windows-x64"; Files = @($mainExe) }
+    @{ Stem = "GpuThermalGuard-$version-windows-x64";            Files = $binaries },
+    @{ Stem = "GpuThermalGuard-$version-no-overlay-windows-x64"; Files = @($mainExe, $agentExe) }
 )
 $sums = [System.Collections.Generic.List[string]]::new()
 foreach ($package in $packages) {
@@ -133,7 +136,7 @@ foreach ($package in $packages) {
 (($sums -join "`n") + "`n") |
     Set-Content -LiteralPath (Join-Path $OutputDirectory 'SHA256SUMS.txt') -Encoding utf8NoBOM -NoNewline
 
-# What GTG's updater reads from a release: the same two binaries as the
+# What GTG's updater reads from a release: the same three binaries as the
 # packages, side by side with the gtg-update.json that lists their SHA-256.
 # Written by the tool the updater's own tests read back, so the manifest is
 # always one the updater accepts. A pre-release is not the latest release, so
@@ -148,10 +151,10 @@ $notes.Add('')
 $notes.AddRange([string[]]@(
     '| Download | Contents |',
     '| --- | --- |',
-    "| ``GpuThermalGuard-$version-windows-x64.zip`` **(recommended)** | ``GpuThermalGuard.exe``, ``gtg_overlay.dll`` (in-game overlay) |",
-    "| ``GpuThermalGuard-$version-no-overlay-windows-x64.zip`` | ``GpuThermalGuard.exe`` -- the same EXE, without the overlay |",
+    "| ``GpuThermalGuard-$version-windows-x64.zip`` **(recommended)** | ``GpuThermalGuard.exe``, ``gtg_overlay.dll`` (in-game overlay), ``gtg-mcp.exe`` (for AI agents, over MCP) |",
+    "| ``GpuThermalGuard-$version-no-overlay-windows-x64.zip`` | ``GpuThermalGuard.exe``, ``gtg-mcp.exe`` -- the same files, without the overlay |",
     '',
-    '`gtg-update.json`, `GpuThermalGuard.exe` and `gtg_overlay.dll` are the files GTG''s updater reads. To install by hand, download a ZIP.',
+    '`gtg-update.json`, `GpuThermalGuard.exe`, `gtg_overlay.dll` and `gtg-mcp.exe` are the files GTG''s updater reads. To install by hand, download a ZIP.',
     ''
 ))
 if ($Unsigned) {

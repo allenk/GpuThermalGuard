@@ -92,8 +92,8 @@ struct LocalState {
         peer::RecordState& out = state.records[static_cast<std::size_t>(ToWire(metric))];
         out.level = as_float(bar.level);
         out.tick = as_float(bar.tick);
+        // `alarm` stays false: only an unsteady FPS set it, and FPS no longer warns.
         out.raised = bar.raised;
-        out.alarm = bar.alarm;
         switch (metric) {
             case compact::Metric::Temperature:
                 out.value = as_float(in.temperature_c);

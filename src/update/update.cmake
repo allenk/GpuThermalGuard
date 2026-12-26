@@ -1,7 +1,8 @@
-# The updater: GTG updates itself from GTG's public releases on GitHub, or from
-# a UNC folder this machine's administrator configures. On by default; off
-# builds GTG without it. bcrypt, wintrust and winhttp are resolved at run time,
-# so nothing is added to the link line.
+# The updater: GTG updates itself from GTG's public releases on GitHub, from a
+# UNC folder this machine's administrator configures, or from another GTG at a
+# private address, which can serve the build it runs. On by default; off builds
+# GTG without it. bcrypt, wintrust, winhttp and ws2_32 are resolved at run
+# time, so nothing is added to the link line.
 option(GTG_FEATURE_UPDATE "Build the updater (GitHub releases or a configured UNC source)" ON)
 if(NOT GTG_FEATURE_UPDATE)
     return()
@@ -14,6 +15,7 @@ set(GTG_UPDATE_SOURCES
     src/update/files.hpp
     src/update/handoff.cpp
     src/update/handoff.hpp
+    src/update/host_address.hpp
     src/update/hosts_trigger.hpp
     src/update/hosts_updates.cpp
     src/update/hosts_updates.hpp
@@ -31,6 +33,8 @@ set(GTG_UPDATE_SOURCES
     src/update/preference.cpp
     src/update/preference.hpp
     src/update/safe_moment.hpp
+    src/update/serve.cpp
+    src/update/serve.hpp
     src/update/source.cpp
     src/update/source.hpp
     src/update/tray_badge.cpp
@@ -39,10 +43,14 @@ set(GTG_UPDATE_SOURCES
     src/update/trust.hpp
     src/update/work_folder.cpp
     src/update/work_folder.hpp
+    src/update/worker.hpp
     src/update/update_resource.h
     # The script and the settings dialog; rc resolves the script beside it.
     src/update/update.rc
 )
+# The resource compiler does not say which files it reads.
+set_source_files_properties(src/update/update.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/update/apply-update.ps1")
 target_sources(GpuThermalGuard PRIVATE ${GTG_UPDATE_SOURCES}
     # The Tray's side: menu, consent, settings dialog (WTL), the Hosts
     # dialog's words.
@@ -118,21 +126,34 @@ target_compile_definitions(gtg_update_standin PRIVATE GTG_FEATURE_UPDATE)
 target_link_libraries(gtg_update_standin PRIVATE gtg_build_options advapi32 shell32 user32)
 add_library(gtg_update_standin_dll SHARED tests/update/standin_dll.cpp)
 target_link_libraries(gtg_update_standin_dll PRIVATE gtg_build_options)
-add_test(NAME gtg_update_apply
-    COMMAND ${GTG_WINDOWS_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
-            -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/update/apply_test.ps1"
-            -Standin $<TARGET_FILE:gtg_update_standin>
-            -Overlay $<TARGET_FILE:gtg_update_standin_dll>)
-# The stand-ins share a supervisor singleton and an update mutex: one run at a
-# time.
-set_tests_properties(gtg_update_apply PROPERTIES TIMEOUT 420 RESOURCE_LOCK gtg_update_standin)
+# Its scenarios in three parts, which run side by side.
+foreach(part RANGE 1 3)
+    add_test(NAME gtg_update_apply_${part}
+        COMMAND ${GTG_WINDOWS_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/update/apply_test.ps1"
+                -Standin $<TARGET_FILE:gtg_update_standin>
+                -Overlay $<TARGET_FILE:gtg_update_standin_dll>
+                -Part ${part}/3)
+    set_tests_properties(gtg_update_apply_${part} PROPERTIES TIMEOUT 240)
+endforeach()
+# The same with gtg-mcp.exe in the install and an agent's client running it.
+if(GTG_FEATURE_MCP)
+    set(GTG_APPLY_TOOL -Tool "$<TARGET_FILE:gtg_mcp>")
+    add_test(NAME gtg_update_apply_tool
+        COMMAND ${GTG_WINDOWS_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/update/apply_test.ps1"
+                -Standin $<TARGET_FILE:gtg_update_standin>
+                -Overlay $<TARGET_FILE:gtg_update_standin_dll>
+                ${GTG_APPLY_TOOL} -Only tool,tool-crash)
+    set_tests_properties(gtg_update_apply_tool PROPERTIES TIMEOUT 240)
+endif()
 # The supervisor with a Tray on a machine with no NVIDIA GPU, on the same
 # stand-in.
 add_test(NAME gtg_supervisor_no_gpu
     COMMAND ${GTG_WINDOWS_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/update/no_gpu_test.ps1"
             -Standin $<TARGET_FILE:gtg_update_standin>)
-set_tests_properties(gtg_supervisor_no_gpu PROPERTIES TIMEOUT 120 RESOURCE_LOCK gtg_update_standin)
+set_tests_properties(gtg_supervisor_no_gpu PROPERTIES TIMEOUT 120)
 # The publish tool's output read by the updater's own code.
 add_test(NAME gtg_update_publish
     COMMAND ${GTG_WINDOWS_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
@@ -146,5 +167,6 @@ add_test(NAME gtg_update_apply_mutants
     COMMAND ${GTG_WINDOWS_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/update/mutate_apply.ps1"
             -Standin $<TARGET_FILE:gtg_update_standin>
-            -Overlay $<TARGET_FILE:gtg_update_standin_dll>)
-set_tests_properties(gtg_update_apply_mutants PROPERTIES TIMEOUT 600 RESOURCE_LOCK gtg_update_standin)
+            -Overlay $<TARGET_FILE:gtg_update_standin_dll>
+            ${GTG_APPLY_TOOL})
+set_tests_properties(gtg_update_apply_mutants PROPERTIES TIMEOUT 600)

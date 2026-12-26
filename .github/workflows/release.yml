@@ -57,7 +57,7 @@ jobs:
         run: >-
           cmake -S . -B out/build/release-ci -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
           "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-          -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          -DVCPKG_TARGET_TRIPLET=x64-windows-static -DGTG_FEATURE_MCP=ON
 
       - name: Build
         shell: pwsh
@@ -79,7 +79,8 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: >-
           ./tools/update/sign-release-files.ps1
-          -Files out/build/release-ci/Release/GpuThermalGuard.exe, out/build/release-ci/Release/gtg_overlay.dll
+          -Files out/build/release-ci/Release/GpuThermalGuard.exe,
+          out/build/release-ci/Release/gtg_overlay.dll, out/build/release-ci/Release/gtg-mcp.exe
           -Certificate tools/update/public-release-signer.cer
           -VerifyWith out/build/release-ci/Release/gtg_update_tests.exe
 
@@ -114,7 +115,8 @@ jobs:
             # Read by GTG's updater from the latest release.
             'dist/update/gtg-update.json',
             'dist/update/GpuThermalGuard.exe',
-            'dist/update/gtg_overlay.dll'
+            'dist/update/gtg_overlay.dll',
+            'dist/update/gtg-mcp.exe'
           )
           # Signing state is in the notes; only a pre-release version is a prerelease.
           if ($tag.Contains('-')) { $arguments += '--prerelease' }

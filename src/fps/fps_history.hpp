@@ -82,6 +82,9 @@ public:
             std::isfinite(snapshot.displayed_fps) &&
             snapshot.displayed_fps >= 0.0) {
             sample.displayed_fps = snapshot.displayed_fps;
+            current_ = snapshot;
+        } else {
+            current_ = {};
         }
 
         if (!samples_.empty() && monotonic_ms == samples_.back().monotonic_ms) {
@@ -100,6 +103,7 @@ public:
     // FPS switched off: the curve and the play time both go.
     void Clear() noexcept {
         samples_.clear();
+        current_ = {};
         play_clock_ = PlayClock{};
     }
 
@@ -114,8 +118,12 @@ public:
         return samples_;
     }
 
+    // What the newest sample was made of; Ready only while it has a rate.
+    [[nodiscard]] const Snapshot& Current() const noexcept { return current_; }
+
 private:
     PlayClock play_clock_;
+    Snapshot current_{};
     std::deque<HistorySample> samples_;
 };
 

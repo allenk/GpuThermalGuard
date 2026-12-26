@@ -384,8 +384,7 @@ peer::HostState Generate(const Behaviour& behaviour, const double t, const int i
     if (behaviour.fps) {
         const double deviation = behaviour.fps_unsteady ? -0.3 * wobble : 0.01 * wobble;
         in.fps = tray::tiny::FpsStability{60.0 * (1.0 + deviation), 60.0, deviation,
-                                          tray::tiny::FpsLevel(deviation),
-                                          tray::tiny::FpsSeverity(deviation)};
+                                          tray::tiny::FpsLevel(deviation)};
     }
     local.version = {0, 0, 0};
     return tray::hosts::Build(local);

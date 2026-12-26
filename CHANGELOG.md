@@ -4,6 +4,44 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.17] - 2026-12-27
+
+GpuThermalGuard 1.3.17: it warns when the GPU driver is reset and lowers the card's power, AI agents can use it as far as you allow, and GPU readings no longer need an NVIDIA card.
+
+### Added
+
+- **An alert when the GPU driver is reset, and Safe Power after it.** GTG listens to the Windows System log. When the driver was reset (a TDR), it shows an alert that stays on top until you dismiss it, sets Safe Power and holds it, across a restart too, until you choose **Restore Normal Power...** in the tray menu; Auto Restore does not end it. A driver error without a reset only alerts. The alert says what to do now -- save, stop GPU jobs, restart Windows -- and after the restart what to check first, with a button that opens Event Viewer at those events. **Last Driver Event...** in the tray menu shows it again. Without a Safe Power below the Working Limit, a reset only alerts.
+- **AI agents can use GTG, over MCP.** `gtg-mcp.exe`, beside GTG, is a Model Context Protocol server that an agent's client starts over standard input and output, with ordinary rights and no network port. **Agent Access...** in the tray menu has four boxes, all unticked at first: read; tune power, inside a range you set; change protection; release a hold after an overheating trip. An agent can try a working limit for 1 to 60 minutes, which ends by itself, or save one, and measure the energy and clocks of a job. It cannot tick a box, cannot end the hold after a driver reset, and an overheating card ends its trial. What you tick, any program running as you can do. `gtg-mcp.exe --setup` prints how to add it to a client, and `--json` runs the same tools from a command line.
+- **End a process from Details.** Click a row to select the process behind it and press **End** twice. GTG asks the program to close and waits five seconds; one that answers but stays open is left alone until you choose **Force**, and one that is not responding or has no window is ended by force. GTG refuses to end itself, critical and kernel processes, and the desktop shell.
+- **Host View.** Double-click the Hosts record for one page per paired host, all of them and not only four: its link and when it was last heard, its own verdict with the reasons, its version against this machine's, and a bar for each record. A host that is lost or offline keeps its last readings, in grey.
+- **GPU, VRAM and temperature without an NVIDIA GPU**, read from Windows for the adapter with the most memory of its own; temperature only where its driver reports one, and no power. Integrated graphics count all the memory they use, as Task Manager's GPU memory does. Details and the top-app names work for that adapter. There is still no protection without an NVIDIA GPU.
+- **OSD background**: how solid the panel behind the OSD is, in nine steps from 100 % to 0 %. 85 % is the default and looks as before. Text, curves and alerts keep their full strength.
+- **Update from another GTG.** The update source can be the address of a GTG on your network, `http://192.168.0.x`. That GTG offers the version it runs, to the private addresses you list and nobody else, and only once you turn it on. A signer pin always applies, and an older version is never installed this way.
+
+### Changed
+
+- **At start, GTG lowers a card that is above your Working Limit to that limit.** A restart or a driver reset puts a card back to its own default, and GTG used to leave it there until you applied the setting. It checks once protection is armed, after a start and after telemetry comes back; it only ever lowers, and does nothing while it only monitors.
+- **A low frame rate no longer raises a warning**, in Tiny or for paired hosts.
+- **A record with nothing behind it is left out of the OSD.** Without an NVIDIA GPU, Temperature, Power, GPU and VRAM used to stand empty. Your arrangement is kept.
+- **`gtg-mcp.exe` is in both packages and among the updater's files.** GTG and it are always of one version, and an answer says so when they differ.
+
+### Fixed
+
+- **An app's RAM left out the files it had mapped.** A model server that mapped its weights showed almost nothing, and at 100 % RAM the OSD named another process. An app now counts what its processes hold for themselves plus the files mapped by the one that maps the most.
+- **Without an NVIDIA GPU, the CPU record drew a curve and no number.**
+- **NET jumped between nothing and the speed of the link** when traffic came in bursts. The number is now the rate over the last second.
+- **FPS stayed `-` for 32-bit programs**, and for a program with two windows drawing at about the same rate, where GTG now reads the one in front.
+- **A read of the update source that never came back stopped all updates** until GTG was restarted, and **Update all** waited forever for a host in that state. Both now have time limits and say where they stopped.
+- **A press of Restore could do nothing** when it fell in the same millisecond as a temperature reading: the cooling time started over.
+
+### Notes
+
+- 1.3.0 updates to 1.3.17 as to any release, and gets `gtg-mcp.exe` with it. Versions 1.3.1 to 1.3.16 were not released here; their changes are part of this one.
+- **On a machine with other graphics too, a reset of theirs may lower your NVIDIA card.** GTG counts Windows' general record of a display driver reset whichever driver it is about. Restoring normal power by hand ends the hold. The driver alert has no off switch yet.
+- The response to a driver reset has been tested with recorded events, not yet in a real reset.
+- An agent's power changes have been tested against a stand-in for the card. On a real one, agents have only read so far.
+- GPU readings without an NVIDIA GPU have been checked on integrated Intel graphics, not yet on a discrete AMD or Intel card.
+
 ## [1.3.0] - 2026-11-16
 
 GpuThermalGuard 1.3: the Direct3D 12 overlay attaches again after a Windows update changed the runtime, and a double-click shows which apps are behind a record.

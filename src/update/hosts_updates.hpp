@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "update/digest.hpp"
+#include "update/hosts_trigger.hpp"
 #include "update/hosts_wire.hpp"
 #include "update/manifest.hpp"
 
@@ -26,6 +27,17 @@ namespace gtg::update {
 inline constexpr std::uint64_t kTriggerAnswerMs = 15'000;
 // During "update all", a host that stays away this long stops it.
 inline constexpr std::uint64_t kRolloutAwayMs = 10 * 60'000;
+
+// During "update all", a host that accepted and whose update status shows one
+// phase this long stops it. Waiting for a safe moment has a limit of its own
+// on the host's side, which this leaves room for. Every other phase takes
+// seconds when it works; a host stuck in one (a check whose read of the source
+// never returned, before 1.3.8) would otherwise hold "update all" for good.
+inline constexpr std::uint64_t kRolloutStallMs = 15 * 60'000;
+
+[[nodiscard]] constexpr std::uint64_t RolloutStallMs(const hosts::Phase phase) noexcept {
+    return phase == hosts::Phase::Waiting ? kTriggerWaitMs + 5 * 60'000 : kRolloutStallMs;
+}
 
 struct HostView {
     std::uint64_t id{};
@@ -73,7 +85,13 @@ public:
         bool stopped_by_reader{};
         bool stopped_no_answer{};
         bool stopped_away{};
+        // Accepted, then one phase for longer than RolloutStallMs: which one.
+        bool stopped_stalled{};
+        hosts::Phase stalled_phase{hosts::Phase::Idle};
         std::uint64_t away_since_ms{};
+        // The current host's phase since it accepted, and since when.
+        hosts::Phase phase{hosts::Phase::Idle};
+        std::optional<std::uint64_t> phase_since_ms;
     };
 
     // `random` makes trigger ids; tests pass their own.
@@ -118,6 +136,9 @@ private:
     [[nodiscard]] bool Askable(const HostView& host) const noexcept;
     void Send(std::uint64_t host, bool force, std::uint64_t now_ms);
     void Advance(std::uint64_t now_ms);
+    // Stops "update all" when the current host, having accepted, stays in one
+    // phase too long.
+    void WatchProgress(std::uint64_t host, const HostView& view, std::uint64_t now_ms);
     void StopAt(std::uint64_t host, std::wstring_view why);
     [[nodiscard]] std::wstring NameOf(std::uint64_t host) const;
 

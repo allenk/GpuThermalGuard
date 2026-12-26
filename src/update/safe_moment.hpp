@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 
 // When a staged update may be handed to the script. From the old Tray's exit
 // to the new one's ready, nothing protects the GPU, so the hand-off waits for a
@@ -23,16 +24,24 @@ struct SafeInputs {
     // This machine has no NVIDIA GPU: no protection to interrupt and no
     // temperature to wait for.
     bool no_gpu{};
+    // An agent is trying a power limit. The trial would end with GTG, before
+    // the time that was promised for it.
+    bool trial{};
+    // When it ends, as a clock shows it; empty once its time is up and it only
+    // waits for the card to cool.
+    std::wstring trial_until;
 };
 
 enum class Wait {
     None,
+    Trial,
     Protection,
     Temperature,
     Overlay,
 };
 
 [[nodiscard]] constexpr Wait SafeMoment(const SafeInputs& in) noexcept {
+    if (in.trial) return Wait::Trial;
     if (!in.no_gpu) {
         if (!in.protection_idle) return Wait::Protection;
         if (!in.temperature_c || *in.temperature_c > in.trigger_c - kSafeMarginC) {

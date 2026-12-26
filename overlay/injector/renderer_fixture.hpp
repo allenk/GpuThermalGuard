@@ -84,14 +84,20 @@ public:
                request_->swapchain_height == height;
     }
 
+    // The same conversion the renderer and the runtime use. Multiplying the
+    // counter by a million first overflows 64 bits after 21.35 days of uptime
+    // at the usual 10 MHz, and the heartbeat then reads as in the future.
     void Beat() {
         if (!section_) return;
         LARGE_INTEGER now{}, frequency{};
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
+        const auto ticks = static_cast<std::uint64_t>(now.QuadPart);
+        const auto per_second = static_cast<std::uint64_t>(frequency.QuadPart);
         std::atomic_ref<std::uint64_t>(section_->heartbeat_us)
-            .store(static_cast<std::uint64_t>(now.QuadPart) * 1'000'000ULL / frequency.QuadPart,
-                   std::memory_order_release);
+            .store(
+                ticks / per_second * 1'000'000ULL + ticks % per_second * 1'000'000ULL / per_second,
+                std::memory_order_release);
     }
 
     // Bounded test schedule, independent clocks for metadata and content.

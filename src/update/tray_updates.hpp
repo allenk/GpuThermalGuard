@@ -6,10 +6,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <string>
-#include <thread>
+#include <string_view>
 #include <utility>
 
 #include "update/decision.hpp"
@@ -19,7 +18,9 @@
 #include "update/manifest.hpp"
 #include "update/preference.hpp"
 #include "update/safe_moment.hpp"
+#include "update/serve.hpp"
 #include "update/source.hpp"
+#include "update/worker.hpp"
 
 // The updater as the Tray runs it: checks on a schedule, the tray menu's
 // entries, consent, staging, the wait for a safe moment, the hand-off to the
@@ -27,7 +28,9 @@
 //
 // Everything that reads the source or the disk runs on a short-lived thread
 // in background mode, one at a time; the UI takes its result with a try-lock on
-// the 200 ms tick and never waits. Nothing here touches NVML or protection: the
+// the 200 ms tick and never waits. A check or a staging that has not returned
+// by its limit fails, and its thread is left behind (update/worker.hpp).
+// Nothing here touches NVML or protection: the
 // Tray hands in what it already knows (SafeInputs) and, once the script has
 // the update, is asked to exit the ordinary way.
 namespace gtg::update {
@@ -53,8 +56,7 @@ struct HostsRequest {
 class TrayUpdates {
 public:
     TrayUpdates() = default;
-
-    ~TrayUpdates() { Shutdown(); }
+    ~TrayUpdates();
 
     TrayUpdates(const TrayUpdates&) = delete;
     TrayUpdates& operator=(const TrayUpdates&) = delete;
@@ -82,6 +84,16 @@ public:
     // Kept in HKLM: it decides whether others may make this machine run new
     // code as admin.
     [[nodiscard]] bool AllowHostsRequests(bool on, std::wstring& error);
+
+    // An update is staged and waits for a safe moment.
+    [[nodiscard]] bool Waiting() const noexcept { return state_ == State::Waiting; }
+
+    // The update is with the script, or being given to it: GTG is about to
+    // exit, unless the script does not take it.
+    [[nodiscard]] bool HandingOver() const noexcept {
+        return state_ == State::HandingOff || state_ == State::Exiting;
+    }
+
     // The release this machine's source named at its last check.
     [[nodiscard]] std::optional<SourceView> SourceRelease() const;
     // A check without notices, for the Hosts dialog; only while idle.
@@ -91,8 +103,8 @@ public:
     // its way. Empty when there is no badge.
     [[nodiscard]] std::wstring BadgeLine() const;
 
-    // What the worker thread hands back, defined with it.
-    struct Shared;
+    // What a background step hands back, defined with the steps.
+    struct StepResult;
 
 private:
     enum class State {
@@ -112,8 +124,15 @@ private:
         bool reinstall{};
     };
 
-    void Launch(std::function<void(Shared&)> job, bool background);
+    // False when a step left behind has not ended: nothing is started.
+    bool Launch(std::function<StepResult()> job, bool background, std::uint64_t limit_ms);
     void TakeResult(std::uint64_t now_ms);
+    // A check or a staging past its limit fails, and its thread is left behind.
+    void LeaveOverdueStep(std::uint64_t now_ms);
+    // A check that read no manifest: the problem is kept for the reader and
+    // logged once per streak of failures.
+    void FailCheck(std::uint64_t now_ms, std::wstring problem, std::wstring_view detail,
+                   bool manual);
     void StartCheck(bool manual);
     void StartStage(Consent consent);
     void StartHandOff();
@@ -126,6 +145,9 @@ private:
     void EndRequest(hosts::Answer answer);
     void SettleRequest(hosts::Answer answer);
     void OpenSettings();
+    // Starts, restarts or stops serving this build as the settings say.
+    void ApplyServing();
+    [[nodiscard]] std::wstring ServeStatusLine() const;
     // True when the update succeeded.
     bool ReportOutcome();
     void Balloon(const std::wstring& text, DWORD icon) const;
@@ -145,6 +167,7 @@ private:
     UpdatePreference preference_;
     State state_{State::Off};
     Wait wait_{Wait::None};
+    std::wstring trial_until_;
     // From the last safe-moment inputs: told to the next build through the plan.
     bool no_gpu_{};
     std::filesystem::path executable_;
@@ -164,8 +187,12 @@ private:
     std::wstring pending_notice_;
     DWORD pending_icon_{};
     std::uint64_t pending_after_ms_{};
-    std::shared_ptr<Shared> shared_;
-    std::thread worker_;
+    Worker<StepResult> worker_;
+    // The running step's limit, and whether the running check was the
+    // reader's.
+    std::uint64_t step_limit_ms_{};
+    bool check_manual_{};
+    UpdateServer server_;
     // A paired host's request being carried out, and since when its update
     // has waited for a safe moment.
     std::optional<HostsRequest> request_;

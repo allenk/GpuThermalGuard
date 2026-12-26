@@ -154,26 +154,19 @@ std::array<std::uint8_t, 3> WireVersion(const Version& version) {
 
 }  // namespace
 
-struct TrayUpdates::Shared {
-    std::mutex mutex;
-    std::optional<Result> result;
+struct TrayUpdates::StepResult {
+    Result value;
 };
 
-void TrayUpdates::Launch(std::function<void(Shared&)> job, const bool background) {
-    // The previous job delivered its result before this one could be asked
-    // for, so its thread is ending.
-    if (worker_.joinable()) worker_.join();
-    if (!shared_) shared_ = std::make_shared<Shared>();
-    worker_ = std::thread([shared = shared_, job = std::move(job), background] {
-        if (background) (void)SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-        try {
-            job(*shared);
-        } catch (...) {
-            std::scoped_lock lock(shared->mutex);
-            shared->result = Result{};
-        }
-        if (background) (void)SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-    });
+TrayUpdates::~TrayUpdates() {
+    Shutdown();
+}
+
+bool TrayUpdates::Launch(std::function<StepResult()> job, const bool background,
+                         const std::uint64_t limit_ms) {
+    if (!worker_.Launch(std::move(job), background, GetTickCount64(), limit_ms)) return false;
+    step_limit_ms_ = limit_ms;
+    return true;
 }
 
 void TrayUpdates::Start(TrayHost host) {
@@ -191,8 +184,8 @@ void TrayUpdates::Start(TrayHost host) {
     (void)seen_.First(preference_.pending_trigger);
     if (preference_.source_invalid) {
         logging::Warning(
-            L"update: the source in the registry is not a valid UNC path; nothing is checked "
-            L"until it is corrected");
+            L"update: the source in the registry is not a valid UNC path or GTG address; "
+            L"nothing is checked until it is corrected");
     } else {
         const UpdateSource source = Source();
         const wchar_t* signer = preference_.pin                          ? L"registry"
@@ -206,6 +199,7 @@ void TrayUpdates::Start(TrayHost host) {
             L"updates are refused until it is corrected");
     }
     folder_writable_ = InspectInstallFolder(install_).user_writable;
+    ApplyServing();
     const std::uint64_t now = GetTickCount64();
     state_ = HasSource() ? State::Idle : State::Off;
     next_check_ms_ = now + kFirstCheckMs;
@@ -322,6 +316,12 @@ void TrayUpdates::Tick(const std::uint64_t now_ms, const SafeInputs& safe) {
         pending_notice_.clear();
     }
     TakeResult(now_ms);
+    LeaveOverdueStep(now_ms);
+    if (worker_.ReapBehind()) {
+        logging::Info(L"update: the step left behind has ended");
+        // The source may answer again: check it now rather than in 15 minutes.
+        if (state_ == State::Idle) next_check_ms_ = std::min(next_check_ms_, now_ms);
+    }
     switch (state_) {
         case State::Settling:
             if (now_ms >= next_poll_ms_) {
@@ -362,6 +362,7 @@ void TrayUpdates::Tick(const std::uint64_t now_ms, const SafeInputs& safe) {
                 break;
             }
             wait_ = SafeMoment(safe);
+            trial_until_ = safe.trial_until;
             no_gpu_ = safe.no_gpu;
             if (wait_ == Wait::None) StartHandOff();
             break;
@@ -371,14 +372,9 @@ void TrayUpdates::Tick(const std::uint64_t now_ms, const SafeInputs& safe) {
 }
 
 void TrayUpdates::TakeResult(const std::uint64_t now_ms) {
-    if (!shared_) return;
-    std::optional<Result> result;
-    {
-        std::unique_lock lock(shared_->mutex, std::try_to_lock);
-        if (!lock.owns_lock() || !shared_->result) return;
-        result.swap(shared_->result);
-    }
-    if (worker_.joinable()) worker_.join();
+    std::optional<StepResult> step = worker_.Take();
+    if (!step) return;
+    Result* const result = &step->value;
 
     if (std::holds_alternative<std::monostate>(*result)) {
         logging::Warning(L"update: a background step ended unexpectedly");
@@ -393,14 +389,8 @@ void TrayUpdates::TakeResult(const std::uint64_t now_ms) {
             next_check_ms_ = now_ms + NextCheckMs(Source().kind, !check->source.manifest);
             if (check->build) running_build_ = check->build;
             if (!check->source.manifest) {
-                manifest_.reset();
-                problem_ = check->source.problem;
-                if (!check_failing_) {
-                    logging::Warning(std::format(L"update check failed: {} {}", problem_,
-                                                 Wide(check->source.detail)));
-                }
-                check_failing_ = true;
-                if (check->manual) Balloon(problem_, NIIF_WARNING);
+                FailCheck(now_ms, std::move(check->source.problem), Wide(check->source.detail),
+                          check->manual);
                 return;
             }
             if (check_failing_) logging::Info(L"update check: the source can be read again");
@@ -514,6 +504,49 @@ void TrayUpdates::TakeResult(const std::uint64_t now_ms) {
     }
 }
 
+void TrayUpdates::FailCheck(const std::uint64_t now_ms, std::wstring problem,
+                            const std::wstring_view detail, const bool manual) {
+    state_ = State::Idle;
+    next_check_ms_ = now_ms + NextCheckMs(Source().kind, true);
+    manifest_.reset();
+    problem_ = std::move(problem);
+    if (!check_failing_) {
+        logging::Warning(std::format(L"update check failed: {} {}", problem_, detail));
+    }
+    check_failing_ = true;
+    if (manual) Balloon(problem_, NIIF_WARNING);
+}
+
+void TrayUpdates::LeaveOverdueStep(const std::uint64_t now_ms) {
+    if (state_ != State::Checking && state_ != State::Staging) return;
+    const auto left = worker_.LeaveIfOverdue(now_ms);
+    if (!left) return;
+    const std::uint64_t minutes = (step_limit_ms_ + 59'999) / 60'000;
+    const bool check = state_ == State::Checking;
+    logging::Warning(std::format(
+        L"update: the {} has not returned within {} min and is left behind; {}",
+        check ? L"check" : L"staging", minutes,
+        left->cancelled ? std::wstring(L"the read it was blocked in was cancelled")
+                        : std::format(L"nothing could be cancelled (Win32 {})", left->error)));
+    if (check) {
+        FailCheck(now_ms,
+                  localization::Format(L"更新來源 {} 分鐘內沒有回應",
+                                       L"The update source did not answer within {} min", minutes),
+                  L"", check_manual_);
+        // A paired host's request waiting on this check is answered: unreadable.
+        if (request_) ContinueRequest();
+        return;
+    }
+    state_ = State::Idle;
+    staged_.reset();
+    Balloon(localization::Format(L"從更新來源讀取檔案，{} 分鐘內沒有完成。",
+                                 L"Reading the files from the update source did not finish "
+                                 L"within {} min.",
+                                 minutes),
+            NIIF_WARNING);
+    if (request_) EndRequest(hosts::Answer::Unreadable);
+}
+
 const ManifestVariant* TrayUpdates::Variant() const noexcept {
     return manifest_ ? manifest_->Find(host_.variant) : nullptr;
 }
@@ -529,14 +562,17 @@ std::optional<Decision> TrayUpdates::Current() const noexcept {
     running.version = host_.version;
     running.build = *running_build_;
     running.linked_unix_ms = linked_unix_ms_;
-    return Decide(running, *manifest_, *variant);
+    const bool host = ParseHostSource(preference_.source).has_value();
+    return Decide(running, *manifest_, *variant, host);
 }
 
 void TrayUpdates::StartCheck(const bool manual) {
     state_ = State::Checking;
-    Launch(
-        [manual, source = Source(), executable = executable_,
-         need_build = !running_build_.has_value()](Shared& shared) {
+    check_manual_ = manual;
+    const UpdateSource source = Source();
+    const bool launched = Launch(
+        [manual, source, executable = executable_,
+         need_build = !running_build_.has_value()]() -> StepResult {
             CheckDone done;
             done.manual = manual;
             const Sha256 sha;
@@ -545,19 +581,29 @@ void TrayUpdates::StartCheck(const bool manual) {
                 if (self.status == ReadResult::Status::Ok) done.build = sha.Of(self.bytes);
             }
             done.source = ReadManifest(source, sha);
-            std::scoped_lock lock(shared.mutex);
-            shared.result = std::move(done);
+            return {std::move(done)};
         },
-        true);
+        true, ReadLimitMs(source.kind, source.policy.deadline_ms, 1));
+    if (launched) return;
+    FailCheck(GetTickCount64(),
+              std::wstring(localization::Select(L"上一次讀取更新來源還沒有結束",
+                                                L"The last read of the update source has not "
+                                                L"ended yet")),
+              L"", manual);
+    if (request_) ContinueRequest();
 }
 
 void TrayUpdates::StartStage(const Consent consent) {
     state_ = State::Staging;
     consent_ = consent;
     staged_.reset();
-    Launch(
-        [consent, source = Source(), variant = host_.variant,
-         pin = PinInEffect(preference_.pin, Source().kind), work = work_](Shared& shared) {
+    const UpdateSource source = Source();
+    // The manifest again, then each file.
+    const ManifestVariant* listed = Variant();
+    const std::uint64_t reads = 1 + (listed != nullptr ? listed->files.size() : 2);
+    const bool launched = Launch(
+        [consent, source, variant = host_.variant, running = host_.version,
+         pin = PinInEffect(preference_.pin, source.kind), work = work_]() -> StepResult {
             StageDone done;
             const Sha256 sha;
             DWORD error = 0;
@@ -599,6 +645,12 @@ void TrayUpdates::StartStage(const Consent consent) {
                 done.answer = hosts::Answer::BelowFloor;
                 done.problem = localization::Select(L"來源上的版本早於 1.2.0，不能安裝。",
                                                     L"The source's version is older than 1.2.0.");
+            } else if (RefusesOlder(source.kind) && read.manifest->version < running) {
+                done.answer = hosts::Answer::NotNewer;
+                done.problem = localization::Select(
+                    L"另一台 GTG 上的版本比這台舊；從 GTG 位址更新不會降版。",
+                    L"The other GTG runs an older version, and an update from a GTG address "
+                    L"never downgrades.");
             }
             if (done.problem.empty()) {
                 StageResult staged = Stage(source, *read.manifest, *found, work, sha);
@@ -617,16 +669,27 @@ void TrayUpdates::StartStage(const Consent consent) {
                     done.manifest = std::move(read.manifest);
                 }
             }
-            std::scoped_lock lock(shared.mutex);
-            shared.result = std::move(done);
+            return {std::move(done)};
         },
-        true);
+        true, ReadLimitMs(source.kind, source.policy.deadline_ms, reads));
+    if (launched) return;
+    state_ = State::Idle;
+    const std::wstring problem(localization::Select(L"上一次讀取更新來源還沒有結束",
+                                                    L"The last read of the update source has "
+                                                    L"not ended yet"));
+    logging::Warning(std::format(L"update not staged: {}", problem));
+    Balloon(problem, NIIF_WARNING);
+    if (request_) EndRequest(hosts::Answer::Unreadable);
 }
 
 void TrayUpdates::StartHandOff() {
     const ManifestVariant* variant = Variant();
     const auto script = EmbeddedScript(GetModuleHandleW(nullptr));
-    if (!staged_ || variant == nullptr || !running_build_ || !script || host_.supervisor_pid == 0) {
+    // A step left behind cannot hold one up here: staging, which comes first,
+    // could not have started while one ran. Checked so the launch below cannot
+    // be refused once the plan is under way.
+    if (!staged_ || variant == nullptr || !running_build_ || !script || host_.supervisor_pid == 0 ||
+        worker_.BehindRunning()) {
         state_ = State::Idle;
         staged_.reset();
         logging::Warning(L"update: the hand-off cannot be prepared");
@@ -663,15 +726,16 @@ void TrayUpdates::StartHandOff() {
     }
     logging::Info(std::format(L"update: safe moment reached; handing {} to the script",
                               VersionText(manifest_->version)));
-    Launch(
+    // No limit: the hand-off waits at most 10 s for the script itself, and a
+    // hand-off is never abandoned half way.
+    (void)Launch(
         [work = work_, plan = std::move(plan), text = std::string(*script),
-         parent = host_.supervisor_pid](Shared& shared) {
+         parent = host_.supervisor_pid]() -> StepResult {
             HandOffDone done;
             done.result = HandOff(work, plan, text, parent);
-            std::scoped_lock lock(shared.mutex);
-            shared.result = std::move(done);
+            return {std::move(done)};
         },
-        false);
+        false, 0);
 }
 
 bool TrayUpdates::Confirm(const bool reinstall) {
@@ -724,6 +788,22 @@ bool TrayUpdates::Confirm(const bool reinstall) {
             L"certificate authority issued, so Windows still shows an unknown publisher): this "
             L"machine installs only files that certificate signed, downloaded over HTTPS and "
             L"checked against the SHA-256 of each file in the release's manifest.");
+    } else if (source.kind == UpdateSource::Kind::Host) {
+        text +=
+            preference_.pin
+                ? localization::Select(
+                      L"\n\n從區域網路上的另一台 GTG 以 HTTP 下載：只安裝釘選的憑證簽署的檔案，並逐一"
+                      L"比對清單裡的 SHA-256。",
+                      L"\n\nDownloaded over HTTP from another GTG on the local network: only "
+                      L"files signed with the pinned certificate are installed, each checked "
+                      L"against the manifest's SHA-256.")
+                : localization::Select(
+                      L"\n\n從區域網路上的另一台 GTG 以 HTTP 下載：沒有設定釘選，所以只安裝公開版"
+                      L"憑證簽署的檔案；那台跑的是內部版本時，請在這台設定內部的釘選。",
+                      L"\n\nDownloaded over HTTP from another GTG on the local network: no pin "
+                      L"is set, so only files signed with the public release certificate are "
+                      L"installed; set the internal pin here if that GTG runs an internal "
+                      L"build.");
     } else if (!preference_.pin) {
         text += localization::Select(
             L"\n\n沒有設定簽章釘選：任何能寫入更新來源的人，都能發佈這台會安裝的版本。",
@@ -744,13 +824,26 @@ void TrayUpdates::OpenSettings() {
         : problem_.empty()
             ? std::wstring(localization::Select(L"來源：尚未檢查", L"Source: not checked yet"))
             : localization::Format(L"來源：{}", L"Source: {}", problem_);
-    UpdateSettingsDialog dialog(preference_, this_build, source_release);
+    // Any signature at all: the receivers check it against their own pin.
+    const bool unsigned_build =
+        VerifySigner(executable_, Digest{}, Sha256{}).verdict == SignerVerdict::Unsigned;
+    UpdateSettingsDialog dialog(preference_, this_build, source_release, ServeStatusLine(),
+                                unsigned_build);
     if (dialog.DoModal(host_.window) != IDOK) return;
-    const std::wstring old_source = preference_.source;
+    const UpdatePreference old = preference_;
+    const std::wstring& old_source = old.source;
     preference_ = LoadUpdatePreference();
-    logging::Info(std::format(L"update settings saved; source={} auto_check={} pin={}",
-                              HasSource() ? Describe(Source()) : std::wstring(L"(invalid)"),
-                              preference_.auto_check, preference_.pin.has_value()));
+    logging::Info(
+        std::format(L"update settings saved; source={} auto_check={} pin={} serve={} "
+                    L"allow={} port={}",
+                    HasSource() ? Describe(Source()) : std::wstring(L"(invalid)"),
+                    preference_.auto_check, preference_.pin.has_value(), preference_.serve,
+                    FormatAllowList(preference_.serve_allow), preference_.serve_port));
+    if (preference_.serve != old.serve || preference_.serve_allow != old.serve_allow ||
+        preference_.serve_port != old.serve_port ||
+        preference_.serve_problem != old.serve_problem) {
+        ApplyServing();
+    }
     if (preference_.source != old_source) {
         manifest_.reset();
         problem_.clear();
@@ -772,6 +865,15 @@ std::wstring TrayUpdates::StatusLine() const {
             return localization::Format(L"正在準備 {}...", L"Preparing {}...", version);
         case State::Waiting:
             switch (wait_) {
+                case Wait::Trial:
+                    return trial_until_.empty()
+                               ? localization::Format(
+                                     L"{}：等待 agent 的功率試用結束",
+                                     L"{}: waiting for an agent's power trial to end", version)
+                               : localization::Format(
+                                     L"{}：等待 agent 的功率試用結束（{}）",
+                                     L"{}: waiting for an agent's power trial to end ({})", version,
+                                     trial_until_);
                 case Wait::Protection:
                     return localization::Format(L"{}：等待保護回到待命",
                                                 L"{}: waiting for protection to be armed", version);
@@ -1080,6 +1182,9 @@ hosts::Status TrayUpdates::HostsStatus() const {
             case Wait::None:
                 status.wait = hosts::WaitFor::None;
                 break;
+            // Hosts that do not know a reason refuse the whole status, so a
+            // trial goes out as what it is to them: protection in use.
+            case Wait::Trial:
             case Wait::Protection:
                 status.wait = hosts::WaitFor::Protection;
                 break;
@@ -1118,26 +1223,64 @@ void TrayUpdates::CheckQuietly() {
     if (state_ == State::Idle) StartCheck(false);
 }
 
-void TrayUpdates::Shutdown() noexcept {
-    if (worker_.joinable()) {
-        if (WaitForSingleObject(worker_.native_handle(), kStopWaitMs) == WAIT_OBJECT_0) {
-            worker_.join();
-        } else {
-            worker_.detach();
-        }
+void TrayUpdates::ApplyServing() {
+    server_.Stop();
+    if (!preference_.serve) return;
+    if (!preference_.serve_problem.empty()) {
+        logging::Warning(L"update server: not serving: " + preference_.serve_problem);
+        return;
     }
+    if (preference_.serve_allow.empty()) {
+        logging::Info(
+            L"update server: serving is on, but the allow list is empty; nothing is served");
+        return;
+    }
+    UpdateServer::Config config;
+    config.port = preference_.serve_port;
+    config.allow = preference_.serve_allow;
+    config.executable = executable_;
+    config.version = host_.version;
+    config.linked_unix_ms = linked_unix_ms_;
+    server_.Start(std::move(config));
+}
+
+std::wstring TrayUpdates::ServeStatusLine() const {
+    if (!preference_.serve) {
+        return std::wstring(localization::Select(L"提供：關閉", L"Serving: off"));
+    }
+    if (!preference_.serve_problem.empty()) {
+        return localization::Format(L"提供：設定無法使用（{}）",
+                                    L"Serving: the settings cannot be "
+                                    L"used ({})",
+                                    preference_.serve_problem);
+    }
+    if (preference_.serve_allow.empty()) {
+        return std::wstring(localization::Select(L"提供：允許清單是空的，沒有提供",
+                                                 L"Serving: the allow list is empty, so nothing "
+                                                 L"is served"));
+    }
+    const UpdateServer::Status status = server_.Read();
+    switch (status.state) {
+        case UpdateServer::Status::State::Serving:
+            return localization::Format(L"提供中：TCP {}，已提供 {} 次",
+                                        L"Serving on TCP {}; {} served", status.port,
+                                        status.served);
+        case UpdateServer::Status::State::Failed:
+            return localization::Format(L"沒有提供：{}", L"Not serving: {}", status.problem);
+        default:
+            return std::wstring(localization::Select(L"提供：啟動中", L"Serving: starting"));
+    }
+}
+
+void TrayUpdates::Shutdown() noexcept {
+    server_.Stop();
+    const std::optional<StepResult> last = worker_.Finish(kStopWaitMs);
     // Exiting for some other reason while a hand-off is unanswered: without its
     // plan, a script that starts late stops instead of updating a GTG the
     // reader closed. One that has already answered keeps the update going.
-    if (state_ == State::HandingOff && shared_) {
-        bool answered = false;
-        {
-            std::scoped_lock lock(shared_->mutex);
-            const auto* done =
-                shared_->result ? std::get_if<HandOffDone>(&*shared_->result) : nullptr;
-            answered = done != nullptr && done->result.ok;
-        }
-        if (!answered) (void)DeleteFileW((work_ / kPlanFileName).c_str());
+    if (state_ == State::HandingOff) {
+        const auto* done = last ? std::get_if<HandOffDone>(&last->value) : nullptr;
+        if (done == nullptr || !done->result.ok) (void)DeleteFileW((work_ / kPlanFileName).c_str());
     }
     state_ = State::Off;
 }

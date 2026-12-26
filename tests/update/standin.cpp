@@ -243,7 +243,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     if (mode == L"--game" && argc > 3) return RunGame(argv[2], std::wcstoul(argv[3], nullptr, 10));
     gtg::supervision::SupervisorOptions options;
-    options.singleton_name = L"Local\\GtgUpdateStandin.Supervisor";
+    const std::wstring singleton =
+        Environment(L"GTG_STANDIN_SINGLETON", L"Local\\GtgUpdateStandin.Supervisor");
+    options.singleton_name = singleton.c_str();
     options.journal = false;
     options.watchdog_ms = EnvironmentMs(L"GTG_STANDIN_WATCHDOG_MS", options.watchdog_ms);
     return gtg::supervision::RunSupervisor(SelfPath().wstring(), SW_HIDE, options);

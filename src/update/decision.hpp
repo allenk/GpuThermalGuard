@@ -31,12 +31,17 @@ enum class Compare {
 struct Decision {
     Compare compare{Compare::SameBuild};
     bool below_floor{};
+    // An older version than the running one, from a source that never takes
+    // this machine back (a GTG at an address): offered by nothing.
+    bool older_refused{};
 };
 
 [[nodiscard]] constexpr Decision Decide(const Running& running, const Manifest& manifest,
-                                        const ManifestVariant& variant) noexcept {
+                                        const ManifestVariant& variant,
+                                        const bool refuse_older = false) noexcept {
     Decision decision;
     decision.below_floor = manifest.version < kFloor;
+    decision.older_refused = refuse_older && manifest.version < running.version;
     if (variant.build == running.build) {
         decision.compare = Compare::SameBuild;
     } else if (manifest.version != running.version) {
@@ -50,13 +55,13 @@ struct Decision {
 
 // An update is offered only for a newer release; a reinstall, which skips just
 // that comparison, for any release this machine's variant has. Neither below
-// the floor.
+// the floor, and no older version from a source that refuses one.
 [[nodiscard]] constexpr bool OffersUpdate(const Decision decision) noexcept {
     return decision.compare == Compare::Newer && !decision.below_floor;
 }
 
 [[nodiscard]] constexpr bool OffersReinstall(const Decision decision) noexcept {
-    return !decision.below_floor;
+    return !decision.below_floor && !decision.older_refused;
 }
 
 }  // namespace gtg::update

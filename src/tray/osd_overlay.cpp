@@ -11,6 +11,7 @@
 #include "topapp/marquee.hpp"
 #include "tray/osd_animation.hpp"
 #include "tray/osd_tiny.hpp"
+#include "telemetry/presentation_reading.hpp"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -26,6 +27,9 @@
 #include <limits>
 #include <utility>
 #include <vector>
+#ifdef GTG_FEATURE_CKP
+#include <chrono>
+#endif
 
 namespace gtg::tray {
 namespace {
@@ -481,6 +485,65 @@ std::uint32_t ReclaimResultTint(const sysmem::reclaim::Outcome& outcome) noexcep
         case sysmem::reclaim::ResultTone::Neutral: break;
     }
     return 0xB4CDD6E2U;
+}
+
+// What became of the process Details was asked to end, in the indicator over
+// the control. A refusal says why, since the reader asked for something and
+// is owed the reason it was not done.
+std::wstring EndResultText(const endtask::Report& report) {
+    using endtask::Outcome;
+    using endtask::Refusal;
+    switch (report.outcome) {
+        case Outcome::Closed:
+            return std::wstring(localization::Select(L"已關閉", L"Closed"));
+        case Outcome::Ended:
+            return std::wstring(localization::Select(L"已強制結束", L"Ended"));
+        case Outcome::StillOpen:
+            return std::wstring(localization::Select(L"仍開著", L"Still open"));
+        case Outcome::Gone:
+            return std::wstring(localization::Select(L"已不存在", L"Already gone"));
+        case Outcome::Refused:
+            switch (report.refusal) {
+                case Refusal::Gtg:
+                    return std::wstring(localization::Select(L"GTG 不結束自己", L"GTG itself"));
+                case Refusal::Critical:
+                    return std::wstring(localization::Select(L"系統必要程序", L"Critical"));
+                case Refusal::NoImage:
+                    return std::wstring(localization::Select(L"系統核心程序", L"Kernel process"));
+                case Refusal::Shell:
+                    return std::wstring(localization::Select(L"桌面殼層", L"Desktop shell"));
+                case Refusal::None:
+                    break;
+            }
+            break;
+        case Outcome::Denied:
+            return std::wstring(localization::Select(L"拒絕存取", L"Access denied"));
+        case Outcome::Stuck:
+            return std::wstring(localization::Select(L"卡在系統中", L"Stuck"));
+        case Outcome::Abandoned:
+        case Outcome::Failed:
+            break;
+    }
+    return std::wstring(localization::Select(L"無法執行", L"Could not run"));
+}
+
+// Green for gone as asked, the neutral ink for gone before anything was done,
+// amber for an app still there by its own choice or held by the system, red
+// where nothing could be done.
+std::uint32_t EndResultTint(const endtask::Report& report) noexcept {
+    switch (report.outcome) {
+        case endtask::Outcome::Closed:
+        case endtask::Outcome::Ended:
+            return 0xFF4BD68BU;
+        case endtask::Outcome::Gone:
+            return 0xB4CDD6E2U;
+        case endtask::Outcome::StillOpen:
+        case endtask::Outcome::Stuck:
+            return 0xFFFFB848U;
+        default:
+            break;
+    }
+    return 0xFFFF5B5EU;
 }
 
 Gdiplus::Color Accent(const compact::Metric metric) noexcept {
@@ -950,7 +1013,9 @@ void DrawMetricCurve(Gdiplus::Graphics& graphics, const std::deque<telemetry::Sa
     flush_segment();
 }
 
+// `opacity` is the reader's background opacity, in percent.
 void DrawMetricLane(Gdiplus::Graphics& graphics,
+                    const int opacity,
                     const std::deque<telemetry::Sample>& samples,
                     const std::uint64_t visible_start,
                     const std::uint64_t visible_end,
@@ -969,8 +1034,9 @@ void DrawMetricLane(Gdiplus::Graphics& graphics,
                     const std::wstring_view annotation = {},
                     const bool stale = false) {
     const Gdiplus::REAL scale = compact::LaneScale(row.Height);
-    Gdiplus::SolidBrush background(Gdiplus::Color(12, 255, 255, 255));
-    graphics.FillRectangle(&background, row);
+    Gdiplus::SolidBrush plate(
+        Gdiplus::Color(compact::BackgroundAlpha(12, opacity), 255, 255, 255));
+    graphics.FillRectangle(&plate, row);
     Gdiplus::Pen separator(Gdiplus::Color(28, 190, 205, 224), 1.0F * scale);
     graphics.DrawLine(&separator, row.X, row.GetBottom(), row.GetRight(), row.GetBottom());
 
@@ -1346,6 +1412,7 @@ void OsdOverlay::SetVisible(const bool should_show) {
         // window that borrowed the expanded shape from a cell comes back as
         // the cells -- after the hide, so the change of shape is not seen.
         LeaveDetails(false);
+        LeaveHostView(false);
         // After the hide, not before: the cadence is decided by asking who
         // wants frames, and this window only stops wanting them once it is
         // actually hidden.
@@ -1508,6 +1575,32 @@ void OsdOverlay::SetFpsEnabled(const bool enabled) noexcept {
     RequestRefresh();
 }
 
+// The default opacity is the look from before the choice existed, which is
+// the opacity every alpha drawn before maps to.
+static_assert(settings::kOsdBackgroundOpacityDefault == compact::kOriginalOpacityPercent);
+
+// Only alpha changes, so no window is re-placed: the next frame, on the
+// desktop and in the game's copy alike, draws it.
+void OsdOverlay::SetBackgroundOpacity(const int percent) noexcept {
+    const int opacity = settings::SanitizeOsdBackgroundOpacity(percent);
+    if (background_opacity_ == opacity) return;
+    background_opacity_ = opacity;
+    RequestRefresh();
+}
+
+void OsdOverlay::SetUnsourcedRecords(const compact::RecordMask unsourced) noexcept {
+    if (unsourced_ == unsourced) return;
+    unsourced_ = unsourced;
+    // Before Initialize the mask alone is what the first placement is sized
+    // from, as for the optional records.
+    if (m_hWnd == nullptr) return;
+    POINT next = Position();
+    const Layout layout = CurrentLayout();
+    (void)FitToWorkArea(next, layout);
+    ApplyPosition(next, layout);
+    RequestRefresh();
+}
+
 void OsdOverlay::SetFpsSnapshot(const fps::Snapshot snapshot) noexcept {
     fps_snapshot_ = snapshot;
     RequestRefresh();
@@ -1605,6 +1698,13 @@ LRESULT OsdOverlay::OnDragMove(UINT, WPARAM, const LPARAM point, BOOL& handled) 
         }
         // The row under the pointer, whose process the footer names.
         const int hover = DetailsRowAt({GET_X_LPARAM(point), GET_Y_LPARAM(point)});
+#ifdef GTG_FEATURE_CKP
+        const int work_hover = DetailsWorkLineAt({GET_X_LPARAM(point), GET_Y_LPARAM(point)});
+        if (work_hover != work_hover_) {
+            work_hover_ = work_hover;
+            if (hover == details_hover_) RenderLatest();
+        }
+#endif
         if (hover != details_hover_) {
             details_hover_ = hover;
             RenderLatest();
@@ -2072,7 +2172,8 @@ bool ShowDirectory(std::wstring directory) noexcept {
 // comes first; a record without one opens Details, sorted by its own column
 // or by GPU's (details::ColumnFor). The lanes and cards have no actions, so
 // any of them opens Details; a compact cell lends Details the expanded shape
-// until it closes. In Details, a row shows where its process works, where
+// until it closes. Hosts is the exception everywhere: it opens the Host View
+// on the host pressed, and lends it the shape the same way. In Details, a row shows where its process works, where
 // that says anything (details::NameFor).
 LRESULT OsdOverlay::OnCellActivate(UINT, WPARAM, const LPARAM point, BOOL& handled) {
     if (!collapsed_) {
@@ -2084,6 +2185,10 @@ LRESULT OsdOverlay::OnCellActivate(UINT, WPARAM, const LPARAM point, BOOL& handl
                 const auto& who = row->representatives[static_cast<std::size_t>(*details_record_)];
                 if (!who.folder.empty()) (void)ShowDirectory(who.directory);
             }
+        } else if (ShowsHostView()) {
+            // The second press of a double-click is still a press: paging
+            // quickly must not lose every other step.
+            return HandleTogglePointer(WM_LBUTTONDOWN, m_hWnd, point);
         } else if (!details_record_) {
             const Layout layout = CurrentLayout();
             const float s = layout.scale;
@@ -2093,7 +2198,13 @@ LRESULT OsdOverlay::OnCellActivate(UINT, WPARAM, const LPARAM point, BOOL& handl
                 static_cast<float>(layout.height) / s, static_cast<float>(GET_X_LPARAM(point)) / s,
                 static_cast<float>(GET_Y_LPARAM(point)) / s);
             if (slot >= 0) {
-                OpenDetails(details::ColumnFor(placed.cells[static_cast<std::size_t>(slot)]));
+                const compact::Metric metric = placed.cells[static_cast<std::size_t>(slot)];
+                if (metric == compact::Metric::Hosts) {
+                    const auto peer = HostViewPeerAt({GET_X_LPARAM(point), GET_Y_LPARAM(point)});
+                    if (peer) OpenHostView(*peer);
+                } else {
+                    OpenDetails(details::ColumnFor(metric));
+                }
             }
         }
 #endif
@@ -2118,8 +2229,13 @@ LRESULT OsdOverlay::OnCellActivate(UINT, WPARAM, const LPARAM point, BOOL& handl
     if (FoldHit(cursor)) return 0;
     const int slot = compact::CellSlotAt(grid, placed, cursor.x, cursor.y);
     if (slot < 0) return 0;
-    // Two records have an action of their own; every other one opens Details.
+    // Two records have an action of their own, Hosts opens the Host View, and
+    // every other one opens Details.
     const compact::Metric metric = placed.cells[static_cast<std::size_t>(slot)];
+    if (metric == compact::Metric::Hosts) {
+        if (const auto peer = HostViewPeerAt(cursor)) OpenHostViewFromCompact(*peer);
+        return 0;
+    }
     if (!details::CellHasAction(metric)) {
         OpenDetailsFromCompact(details::ColumnFor(metric));
         return 0;
@@ -2132,8 +2248,8 @@ LRESULT OsdOverlay::OnCellActivate(UINT, WPARAM, const LPARAM point, BOOL& handl
     return 0;
 }
 
-bool OsdOverlay::BeginAction(const int slot,
-                             const compact::Metric metric) noexcept {
+bool OsdOverlay::BeginAction(const int slot, const compact::Metric metric,
+                             std::wstring label) noexcept {
     try {
         // The indicator is its own topmost window; never over a game that the
         // overlay is standing in for.
@@ -2190,9 +2306,10 @@ bool OsdOverlay::BeginAction(const int slot,
         // reclaim's length is set by the processes being trimmed and the
         // probe's by a fixed window -- so whatever is drawn here must not look
         // like it is counting down to anything.
-        if (!busy_indicator_.Begin(m_hWnd, cell, argb, geometry.scale,
-                                   CompactLabel(metric),
-                                   animation::kDefaultEffect)) {
+        if (!busy_indicator_.Begin(
+                m_hWnd, cell, argb, geometry.scale,
+                label.empty() ? std::wstring(CompactLabel(metric)) : std::move(label),
+                animation::kDefaultEffect)) {
             return false;
         }
 
@@ -2286,6 +2403,50 @@ void OsdOverlay::BeginNetworkProbe(const int slot) noexcept {
     }
 }
 
+// End the selected process. The work is not the action worker's: EndAction
+// joins that one, and it runs on collapsing, leaving Details, a display
+// change and a session lock -- a join on a job that can wait 8 s would freeze
+// the OSD. The job is endtask::Job's, polled here, and it outlives the
+// indicator.
+void OsdOverlay::BeginEnd(const endtask::Mode mode) noexcept {
+    if (!details_selected_ || !details_record_ || end_job_.Busy()) return;
+    try {
+        const details::Selection target = *details_selected_;
+        if (!BeginAction(-1, MetricOf(*details_record_), target.name)) return;
+        active_action_ = CellAction::End;
+        end_target_ = target;
+        if (!end_job_.Start({target.pid, target.created, target.name}, mode)) {
+            end_target_.reset();
+            EndAction();
+        }
+    } catch (...) {
+        end_target_.reset();
+        EndAction();
+    }
+}
+
+// A finished job's report, applied to the selection it was started from: an
+// app that stayed open is offered Force, and a process that is gone is no
+// longer selected. Another selection since is left alone.
+void OsdOverlay::ApplyEndReport(const endtask::Report& report) noexcept {
+    const bool same = end_target_ && details_selected_ && *end_target_ == *details_selected_;
+    end_target_.reset();
+    if (!same) return;
+    switch (report.outcome) {
+        case endtask::Outcome::StillOpen:
+            details_force_offered_ = true;
+            break;
+        case endtask::Outcome::Closed:
+        case endtask::Outcome::Ended:
+        case endtask::Outcome::Gone:
+            ClearDetailsSelection();
+            break;
+        default:
+            break;
+    }
+    if (m_hWnd != nullptr) RequestRefresh();
+}
+
 void OsdOverlay::EndAction() noexcept {
     action_slot_ = -1;
     if (m_hWnd != nullptr) KillTimer(kActionTimerId);
@@ -2306,6 +2467,16 @@ void OsdOverlay::EndAction() noexcept {
 }
 
 LRESULT OsdOverlay::OnOverlayTimer(UINT, const WPARAM id, LPARAM, BOOL& handled) {
+    if (id == kConfirmTimerId) {
+        // An armed End or Force that was not pressed again goes back to
+        // asking for a first press.
+        KillTimer(kConfirmTimerId);
+        if (details_armed_until_ != 0) {
+            details_armed_until_ = 0;
+            RequestRefresh();
+        }
+        return 0;
+    }
     if (id != kActionTimerId) {
         handled = FALSE;
         return 0;
@@ -2316,23 +2487,31 @@ LRESULT OsdOverlay::OnOverlayTimer(UINT, const WPARAM id, LPARAM, BOOL& handled)
         return 0;
     }
     // How long this particular action is allowed to take, and how long its
-    // answer stays up. The rest of this function is identical for both, which
-    // is why only the numbers are chosen here.
-    const bool is_network = active_action_ == CellAction::Network;
-    const std::uint64_t minimum_visible_ms =
-        is_network ? net::action::kMinimumVisibleMs
-                   : sysmem::reclaim::kMinimumVisibleMs;
-    const std::uint64_t result_hold_ms =
-        is_network ? net::action::kResultHoldMs : sysmem::reclaim::kResultHoldMs;
-    const std::uint64_t budget_ms =
-        is_network ? net::action::kWorkBudgetMs : sysmem::reclaim::kWorkBudgetMs;
+    // answer stays up. The rest of this function is identical for every
+    // action, which is why only the numbers are chosen here.
+    std::uint64_t minimum_visible_ms = sysmem::reclaim::kMinimumVisibleMs;
+    std::uint64_t result_hold_ms = sysmem::reclaim::kResultHoldMs;
+    std::uint64_t budget_ms = sysmem::reclaim::kWorkBudgetMs;
+    if (active_action_ == CellAction::Network) {
+        minimum_visible_ms = net::action::kMinimumVisibleMs;
+        result_hold_ms = net::action::kResultHoldMs;
+        budget_ms = net::action::kWorkBudgetMs;
+    } else if (active_action_ == CellAction::End) {
+        minimum_visible_ms = endtask::kMinimumVisibleMs;
+        result_hold_ms = endtask::kResultHoldMs;
+        budget_ms = endtask::kWorkBudgetMs;
+    }
     // Written once. "Is this deadline behind us" is not a rule belonging to
     // either action, and giving each its own copy is how the two would drift.
     const auto elapsed = [now](const std::uint64_t deadline) {
         return deadline != 0 && now >= deadline;
     };
+    // The end job is not the action worker and keeps its own state.
+    const bool done = active_action_ == CellAction::End
+                          ? !end_job_.Busy()
+                          : action_done_.load(std::memory_order_acquire);
 
-    if (action_done_.load(std::memory_order_acquire)) {
+    if (done) {
         if (action_visible_until_ms_ == 0) {
             // Work can finish faster than a reader can perceive. The floor is
             // what stops the indicator flashing past and inviting a second
@@ -2415,6 +2594,19 @@ bool OsdOverlay::ReportActionResult(const std::uint64_t now) noexcept {
                 net::action::ResultText(net_verdict_, net_status_),
                 net::action::TintFor(net_verdict_.grade),
                 net::action::BarsFor(net_verdict_.grade));
+            return true;
+        }
+        case CellAction::End: {
+            // The job logged itself; here it is only shown, and applied to
+            // the selection.
+            const auto report = end_job_.Take();
+            if (!report) return false;
+            ApplyEndReport(*report);
+            try {
+                busy_indicator_.ShowResult(EndResultText(*report), EndResultTint(*report));
+            } catch (...) {
+                return false;
+            }
             return true;
         }
         case CellAction::None: break;
@@ -2553,8 +2745,8 @@ LRESULT OsdOverlay::HandleTogglePointer(const UINT message, const HWND input_win
     const bool on_overlay = OverlayHit(cursor);
     const bool on_fold = FoldHit(cursor);
     const bool on_details_button = DetailsButtonHit(cursor);
-    // Details' back control, its action where the sorted column has one, and
-    // its column headings.
+    // Details' back control, its title control where there is one, its
+    // column headings and its rows.
     details::Hit on_details{};
     if (ShowsDetails()) {
         const float s = geometry.scale;
@@ -2563,8 +2755,10 @@ LRESULT OsdOverlay::HandleTogglePointer(const UINT message, const HWND input_win
                                                static_cast<int>(topapp::kDetailsRows));
         on_details = details::HitTest(box, static_cast<float>(cursor.x) / s,
                                       static_cast<float>(cursor.y) / s,
-                                      details::ActionOf(*details_record_) != details::Action::None);
+                                      DetailsControl() != details::Action::None);
     }
+    // The Host View's back, pager halves and chips.
+    const host_view::Hit on_host_view = ShowsHostView() ? HostViewHitAt(cursor) : host_view::Hit{};
 
     if (message == WM_LBUTTONDOWN) {
         if (on_overlay) {
@@ -2592,6 +2786,19 @@ LRESULT OsdOverlay::HandleTogglePointer(const UINT message, const HWND input_win
         if (on_details.target != details::Target::None) {
             details_gesture_.Press(true, cursor.x, cursor.y);
             details_pressed_ = on_details;
+            // Who a row press is about is decided now: by the release a new
+            // table may have put another app in that place.
+            details_press_selection_.reset();
+            if (on_details.target == details::Target::Row && details_record_) {
+                if (const topapp::DetailsRow* row = ListedDetailsRow(on_details.row))
+                    details_press_selection_ = details::SelectionOf(*row, *details_record_);
+            }
+            ::SetCapture(input_window);
+            return 0;
+        }
+        if (on_host_view.target != host_view::Target::None) {
+            host_view_gesture_.Press(true, cursor.x, cursor.y);
+            host_view_pressed_ = on_host_view;
             ::SetCapture(input_window);
             return 0;
         }
@@ -2639,6 +2846,15 @@ LRESULT OsdOverlay::HandleTogglePointer(const UINT message, const HWND input_win
             details_gesture_.Release(captured && on_details == details_pressed_);
         const details::Hit details_hit = details_pressed_;
         details_pressed_ = {};
+        // Taken before the capture is released: losing capture cancels every
+        // gesture, and this one is being settled, not cancelled.
+        std::optional<details::Selection> pressed_selection = std::move(details_press_selection_);
+        details_press_selection_.reset();
+        // Released on what it was pressed on, as for Details.
+        const bool host_view_click =
+            host_view_gesture_.Release(captured && on_host_view == host_view_pressed_);
+        const host_view::Hit host_view_hit = host_view_pressed_;
+        host_view_pressed_ = {};
         const bool toggle = toggle_gesture_.Release(on_chevron && captured);
         if (captured) ::ReleaseCapture();
         EndDragImage();
@@ -2646,32 +2862,52 @@ LRESULT OsdOverlay::HandleTogglePointer(const UINT message, const HWND input_win
             if (captured) FinishArrangement(from_slot, cursor);
         } else if (details_click) {
             if (details_hit.target == details::Target::Sort) {
-                // The reader's column from now on, GPU included.
+                // The reader's column from now on, GPU included. A selection
+                // was the representative of the old column; it goes.
                 details_record_ = details_hit.column;
                 details_opening_column_ = false;
+                ClearDetailsSelection();
                 RenderLatest();
             } else if (details_hit.target == details::Target::Name) {
                 details_view_ = details::NextView(details_view_);
                 RenderLatest();
             } else if (details_hit.target == details::Target::Action) {
-                // The column's own action, as its compact cell would run it on a
-                // double-click; the indicator stands over the control.
-                switch (details::ActionOf(*details_record_)) {
-                    case details::Action::Reclaim:
-                        BeginReclaim(-1);
-                        break;
-                    case details::Action::Latency:
-                        BeginNetworkProbe(-1);
-                        break;
-                    case details::Action::None:
-                        break;
+                PressDetailsControl();
+            } else if (details_hit.target == details::Target::Row) {
+                // A row selects its process, as in Task Manager: the selected
+                // row pressed again stays selected, so a double-click still
+                // shows its directory, and the space under the rows clears.
+                if (!pressed_selection) {
+                    ClearDetailsSelection();
+                } else if (!details_selected_ || *details_selected_ != *pressed_selection) {
+                    ClearDetailsSelection();
+                    details_selected_ = std::move(pressed_selection);
                 }
+                RenderLatest();
             } else {
                 LeaveDetails(true);
             }
+        } else if (host_view_click) {
+            if (host_view_hit.target == host_view::Target::Back) {
+                LeaveHostView(true);
+            } else if (host_view_peer_ && !hosts_.all.empty()) {
+                const std::size_t count = hosts_.all.size();
+                const std::size_t at = host_view::IndexOf(hosts_.all, *host_view_peer_);
+                std::size_t next = at;
+                if (host_view_hit.target == host_view::Target::Previous) {
+                    next = host_view::Step(at, count, false);
+                } else if (host_view_hit.target == host_view::Target::Next) {
+                    next = host_view::Step(at, count, true);
+                } else if (host_view_hit.chip < count) {
+                    next = host_view_hit.chip;
+                }
+                host_view_peer_ = hosts_.all[next].peer;
+                RenderLatest();
+            }
         } else if (details_button_click) {
             // The button opens Details on GPU, the dashboard's own subject,
-            // and closes it again when it is open.
+            // and closes it again when it is open. Over the Host View it
+            // opens Details in its place.
             if (details_record_) {
                 LeaveDetails(true);
             } else {
@@ -2702,6 +2938,9 @@ LRESULT OsdOverlay::HandleTogglePointer(const UINT message, const HWND input_win
     details_gesture_.Cancel();
     details_button_gesture_.Cancel();
     details_pressed_ = {};
+    details_press_selection_.reset();
+    host_view_gesture_.Cancel();
+    host_view_pressed_ = {};
     EndDragImage();
     EndAction();
     if (message == WM_CANCELMODE && ::GetCapture() == input_window)
@@ -2712,8 +2951,9 @@ LRESULT OsdOverlay::HandleTogglePointer(const UINT message, const HWND input_win
 void OsdOverlay::ToggleCollapsed() noexcept {
     // Details belongs to the expanded view: collapsing leaves it, and the
     // next expand shows the lanes or cards again. Opened from a cell, that is
-    // also the way back to the cells.
+    // also the way back to the cells. The Host View likewise.
     ForgetDetails();
+    ForgetHostView();
     SwitchShape();
     RenderLatest();
 }
@@ -2772,6 +3012,8 @@ void OsdOverlay::SetHostsEnabled(const bool enabled) noexcept {
     if (hosts_enabled_ == enabled) return;
     hosts_enabled_ = enabled;
     if (m_hWnd == nullptr) return;
+    // Without the record there is no host to show.
+    if (!enabled) LeaveHostView(false);
     // The arrangement gains or loses a cell, and the expanded view a lane.
     const POINT position = Position();
     const auto layout = CurrentLayout();
@@ -2783,24 +3025,58 @@ void OsdOverlay::SetHostsEnabled(const bool enabled) noexcept {
 
 void OsdOverlay::SetHosts(osd_hosts::View view) noexcept {
     if (hosts_ == view) return;
+    // Every paired host's page changes each second; the record only shows
+    // four, so only they, or an open page, ask for a frame.
+    const bool drawn =
+        ShowsHostView() || !(hosts_.shown == view.shown) || hosts_.paired != view.paired;
     try {
         hosts_ = std::move(view);
     } catch (...) {
         return;
     }
-    if (hosts_enabled_) RequestRefresh();
+    // The last pair removed: nothing left to page through.
+    if (host_view_peer_ && hosts_.all.empty()) {
+        LeaveHostView(true);
+        return;
+    }
+    if (hosts_enabled_ && drawn) RequestRefresh();
 }
+
+#ifdef GTG_FEATURE_CKP
+void OsdOverlay::SetWork(details::WorkView view) noexcept {
+    if (work_ == view) return;
+    try {
+        work_ = std::move(view);
+    } catch (...) {
+        return;
+    }
+    if (work_hover_ >= static_cast<int>(work_.lines.size())) work_hover_ = -1;
+    if (ShowsDetails()) RequestRefresh();
+}
+#endif
 
 void OsdOverlay::OpenDetails(const topapp::Column column) noexcept {
     if (collapsed_) return;
+    // The Host View gives way, and a shape it borrowed is Details' to give
+    // back.
+    if (host_view_peer_) {
+        const bool borrowed = host_view_from_compact_;
+        ForgetHostView();
+        details_from_compact_ = borrowed;
+    }
     details_record_ = details::OpeningColumn(column, details_available_);
     details_opening_column_ = true;
     // A table left from an earlier opening describes another moment.
     details_.reset();
     details_gesture_.Cancel();
     details_pressed_ = {};
+    details_press_selection_.reset();
+    ClearDetailsSelection();
     details_view_ = details::NameView::Name;
     details_hover_ = -1;
+#ifdef GTG_FEATURE_CKP
+    work_hover_ = -1;
+#endif
     RenderLatest();
 }
 
@@ -2832,10 +3108,180 @@ void OsdOverlay::ForgetDetails() noexcept {
     details_.reset();
     details_gesture_.Cancel();
     details_pressed_ = {};
+    details_press_selection_.reset();
+    ClearDetailsSelection();
     details_from_compact_ = false;
     details_view_ = details::NameView::Name;
     details_hover_ = -1;
+#ifdef GTG_FEATURE_CKP
+    work_hover_ = -1;
+#endif
     details_opening_column_ = false;
+}
+
+void OsdOverlay::OpenHostView(const std::uint64_t peer) noexcept {
+    if (collapsed_) return;
+    // Details gives way, and a shape it borrowed is the Host View's to give
+    // back.
+    if (details_record_) {
+        if (DetailsActionRunning()) EndAction();
+        const bool borrowed = details_from_compact_;
+        ForgetDetails();
+        host_view_from_compact_ = borrowed;
+    }
+    host_view_peer_ = peer;
+    host_view_gesture_.Cancel();
+    host_view_pressed_ = {};
+    RenderLatest();
+}
+
+void OsdOverlay::OpenHostViewFromCompact(const std::uint64_t peer) noexcept {
+    if (!collapsed_) {
+        OpenHostView(peer);
+        return;
+    }
+    // As Details does: expanded with the chevron kept in place, one frame.
+    ForgetHostView();
+    SwitchShape();
+    OpenHostView(peer);
+    host_view_from_compact_ = true;
+}
+
+void OsdOverlay::LeaveHostView(const bool draw) noexcept {
+    if (!host_view_peer_) return;
+    const bool back_to_compact = host_view_from_compact_;
+    ForgetHostView();
+    if (back_to_compact && !collapsed_) SwitchShape();
+    if (draw) RenderLatest();
+}
+
+void OsdOverlay::ForgetHostView() noexcept {
+    host_view_peer_.reset();
+    host_view_from_compact_ = false;
+    host_view_gesture_.Cancel();
+    host_view_pressed_ = {};
+}
+
+std::optional<std::uint64_t> OsdOverlay::HostViewPeerAt(const POINT point) const {
+    const Layout layout = CurrentLayout();
+    const float s = layout.scale;
+    const float width = static_cast<float>(layout.width) / s;
+    const float height = static_cast<float>(layout.height) / s;
+    const float x = static_cast<float>(point.x) / s;
+    const float y = static_cast<float>(point.y) / s;
+    const auto placed = CurrentPlacement();
+    int slot = -1;
+    for (int i = 0; i < placed.count; ++i) {
+        if (placed.cells[static_cast<std::size_t>(i)] == compact::Metric::Hosts) slot = i;
+    }
+    const std::size_t shown = std::min(hosts_.shown.size(), peer::kShownHosts);
+    std::optional<std::size_t> index;
+    if (slot >= 0 && collapsed_) {
+        const auto grid = compact::MakeCellGrid(layout.columns, layout.width, s);
+        const auto origin = compact::CellOriginAt(grid, placed, slot);
+        const host_view::Box cell{origin.x / s, origin.y / s, grid.cell_width_dip,
+                                  compact::kCellHeightDip};
+        index = host_view::PlaceAt(shown, x, y, [&](const std::size_t i) {
+            return host_view::CellPlace(cell, shown, i, 1.0F);
+        });
+    } else if (slot >= 0 && cards_) {
+        const compact::CardBox box = compact::CardAt(slot, placed.count, width, height);
+        const host_view::Box card{box.x, box.y, box.width, box.height};
+        const bool wide = box.width > width / 2.0F;
+        index = host_view::PlaceAt(shown, x, y, [&](const std::size_t i) {
+            return host_view::CardPlace(card, wide, shown, i, 1.0F);
+        });
+    } else if (slot >= 0 && placed.count > 0) {
+        // The lanes as DrawSurface lays them out, and as ExpandedSlotAt reads
+        // them.
+        const float row_height =
+            (height - details::kTopDip) / static_cast<float>(placed.count) - 2.0F;
+        const host_view::Box row{details::kMarginDip,
+                                 details::kTopDip + static_cast<float>(slot) * (row_height + 2.0F),
+                                 width - 2.0F * details::kMarginDip, row_height};
+        index = host_view::PlaceAt(
+            shown, x, y, [&](const std::size_t i) { return host_view::LanePlace(row, i, 1.0F); });
+    }
+    if (index) return hosts_.shown[*index].peer;
+    return host_view::OpeningPeer(hosts_.all);
+}
+
+host_view::Hit OsdOverlay::HostViewHitAt(const POINT point) const noexcept {
+    const Layout layout = CurrentLayout();
+    const float s = layout.scale;
+    const auto geometry =
+        host_view::MakeGeometry(static_cast<float>(layout.width) / s,
+                                static_cast<float>(layout.height) / s, hosts_.all.size());
+    return host_view::HitTest(geometry, static_cast<float>(point.x) / s,
+                              static_cast<float>(point.y) / s);
+}
+
+void OsdOverlay::ClearDetailsSelection() noexcept {
+    details_selected_.reset();
+    details_force_offered_ = false;
+    details_armed_until_ = 0;
+    if (m_hWnd != nullptr) KillTimer(kConfirmTimerId);
+}
+
+void OsdOverlay::ReconcileDetailsSelection() noexcept {
+    if (!details_selected_ || !details_record_ || !details_) return;
+    // A table that lists nothing for the column -- paused, or the column not
+    // measured yet -- says nothing about the selection either way.
+    const std::uint32_t bit = topapp::Bit(*details_record_);
+    if (details_->paused || (details_->available & bit) == 0 || (details_->measured & bit) == 0)
+        return;
+    try {
+        const Layout layout = CurrentLayout();
+        const float s = layout.scale;
+        const auto geometry = details::MakeGeometry(static_cast<float>(layout.width) / s,
+                                                    static_cast<float>(layout.height) / s,
+                                                    static_cast<int>(topapp::kDetailsRows));
+        const auto listed = details::Listed(&*details_, *details_record_, geometry.rows);
+        if (details::PlaceOf(*details_, listed, *details_selected_) < 0) ClearDetailsSelection();
+    } catch (...) {
+        ClearDetailsSelection();
+    }
+}
+
+details::Action OsdOverlay::DetailsControl() const noexcept {
+    if (!details_record_) return details::Action::None;
+    return details::ControlOf(*details_record_, details_selected_.has_value(),
+                              details_force_offered_);
+}
+
+void OsdOverlay::PressDetailsControl() noexcept {
+    const details::Action control = DetailsControl();
+    switch (control) {
+        case details::Action::Reclaim:
+            // The column's own action, as its compact cell would run it on a
+            // double-click; the indicator stands over the control.
+            BeginReclaim(-1);
+            break;
+        case details::Action::Latency:
+            BeginNetworkProbe(-1);
+            break;
+        case details::Action::End:
+        case details::Action::Force: {
+            // One job at a time; the control is drawn muted meanwhile.
+            if (end_job_.Busy()) return;
+            // Nothing pops up and nothing takes focus: the first press arms
+            // the control, a second within endtask::kConfirmMs starts it.
+            const std::uint64_t now = GetTickCount64();
+            if (details_armed_until_ != 0 && now < details_armed_until_) {
+                details_armed_until_ = 0;
+                KillTimer(kConfirmTimerId);
+                BeginEnd(control == details::Action::Force ? endtask::Mode::Force
+                                                           : endtask::Mode::Polite);
+            } else {
+                details_armed_until_ = now + endtask::kConfirmMs;
+                (void)SetTimer(kConfirmTimerId, static_cast<UINT>(endtask::kConfirmMs));
+            }
+            RenderLatest();
+            break;
+        }
+        case details::Action::None:
+            break;
+    }
 }
 
 int OsdOverlay::DetailsRowAt(const POINT point) const noexcept {
@@ -2848,6 +3294,22 @@ int OsdOverlay::DetailsRowAt(const POINT point) const noexcept {
     return details::RowIndexAt(geometry, static_cast<float>(point.x) / s,
                                static_cast<float>(point.y) / s);
 }
+
+#ifdef GTG_FEATURE_CKP
+int OsdOverlay::DetailsWorkLineAt(const POINT point) const noexcept {
+    if (!ShowsDetails() || !work_.present || work_.lines.empty()) return -1;
+    const Layout layout = CurrentLayout();
+    const float s = layout.scale;
+    const auto geometry = details::MakeGeometry(static_cast<float>(layout.width) / s,
+                                                static_cast<float>(layout.height) / s,
+                                                static_cast<int>(topapp::kDetailsRows));
+    const auto block = details::MakeWorkBlock(geometry);
+    if (!block) return -1;
+    const int index = details::WorkLineIndexAt(*block, static_cast<float>(point.x) / s,
+                                               static_cast<float>(point.y) / s);
+    return index < static_cast<int>(work_.lines.size()) ? index : -1;
+}
+#endif
 
 // The table's row listed at `index`, as the painter lists them, or null.
 const topapp::DetailsRow* OsdOverlay::ListedDetailsRow(const int index) const noexcept {
@@ -2876,6 +3338,12 @@ void OsdOverlay::SetTopAppDetails(const topapp::Details& details) noexcept {
         if (details_opening_column_)
             details_record_ = details::OpeningColumn(*details_record_, details_available_);
     }
+    // A job whose indicator was taken down before it finished still says
+    // what became of the selection.
+    if (!(busy_indicator_.Active() && active_action_ == CellAction::End)) {
+        if (const auto report = end_job_.Take()) ApplyEndReport(*report);
+    }
+    ReconcileDetailsSelection();
     RequestRefresh();
 }
 
@@ -3632,19 +4100,28 @@ std::wstring HostStateText(const osd_hosts::Host& host) {
     return {};
 }
 
+// Between the shared place geometry, in plain floats, and GDI+.
+host_view::Box ToBox(const Gdiplus::RectF& rect) {
+    return {rect.X, rect.Y, rect.Width, rect.Height};
+}
+
+Gdiplus::RectF ToRect(const host_view::Box& box) {
+    return {box.x, box.y, box.width, box.height};
+}
+
 // The compact cell: the record's label like every other cell's, then one host
 // as bars under its name, two side by side under their names, three or four
 // in a 2 x 2 grid. Each host carries its own attention in its frame; the cell
 // itself takes none, because a lit sand edge reads as the amber of a host on
 // safe power.
-void DrawHostsCell(Gdiplus::Graphics& graphics, const Gdiplus::RectF& cell,
+void DrawHostsCell(Gdiplus::Graphics& graphics, const int opacity, const Gdiplus::RectF& cell,
                    const compact::Placement& placed, const osd_hosts::View& view,
                    Gdiplus::Font& small_font, Gdiplus::FontFamily& family, const bool animate,
                    const std::uint64_t now_ms, const float s) {
     const Gdiplus::Color accent = Accent(compact::Metric::Hosts);
     Gdiplus::GraphicsPath path;
     AddRoundedRectangle(path, cell, 3.0F * s);
-    Gdiplus::SolidBrush background(WithAlpha(accent, 15));
+    Gdiplus::SolidBrush background(WithAlpha(accent, compact::BackgroundAlpha(15, opacity)));
     Gdiplus::Pen border(WithAlpha(accent, 42), s);
     graphics.FillPath(&background, &path);
     graphics.DrawPath(&border, &path);
@@ -3661,14 +4138,17 @@ void DrawHostsCell(Gdiplus::Graphics& graphics, const Gdiplus::RectF& cell,
                  WithAlpha(accent, 200), Gdiplus::StringAlignmentFar);
     }
     if (shown == 0) return;
-    const Gdiplus::RectF content{cell.X + 3.0F * s, cell.Y + 15.0F * s, cell.Width - 6.0F * s,
-                                 cell.Height - 18.0F * s};
+    // The places the double-click reads too.
+    const auto place = [&](const std::size_t i) {
+        return ToRect(host_view::CellPlace(ToBox(cell), shown, i, s));
+    };
     const auto metrics = osd_hosts::CellMetrics(placed);
     Gdiplus::Font letter_font(&family, tiny::kLetterEmDip * s, Gdiplus::FontStyleBold,
                               Gdiplus::UnitPixel);
     Gdiplus::Font name_font(&family, 6.5F * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     if (shown == 1) {
         const osd_hosts::Host& host = view.shown[0];
+        const Gdiplus::RectF content = place(0);
         DrawHostFrame(graphics, content, host, animate, now_ms, s, 2.0F);
         DrawText(graphics, host.name,
                  {content.X + 2.0F * s, content.Y, content.Width - 4.0F * s, 8.0F * s}, name_font,
@@ -3681,12 +4161,9 @@ void DrawHostsCell(Gdiplus::Graphics& graphics, const Gdiplus::RectF& cell,
         return;
     }
     if (shown == 2) {
-        const float column_width = (content.Width - 3.0F * s) / 2.0F;
         for (std::size_t i = 0; i < 2; ++i) {
             const osd_hosts::Host& host = view.shown[i];
-            const Gdiplus::RectF column{
-                content.X + static_cast<float>(i) * (column_width + 3.0F * s), content.Y,
-                column_width, content.Height};
+            const Gdiplus::RectF column = place(i);
             DrawHostFrame(graphics, column, host, animate, now_ms, s, 2.0F);
             DrawText(graphics, host.name,
                      {column.X + 1.0F * s, column.Y, column.Width - 2.0F * s, 8.0F * s}, name_font,
@@ -3699,14 +4176,9 @@ void DrawHostsCell(Gdiplus::Graphics& graphics, const Gdiplus::RectF& cell,
         }
         return;
     }
-    const float quarter_width = (content.Width - 3.0F * s) / 2.0F;
-    const float quarter_height = (content.Height - 3.0F * s) / 2.0F;
     for (std::size_t i = 0; i < shown && i < 4; ++i) {
         const osd_hosts::Host& host = view.shown[i];
-        const Gdiplus::RectF quarter{
-            content.X + static_cast<float>(i % 2) * (quarter_width + 3.0F * s),
-            content.Y + static_cast<float>(i / 2) * (quarter_height + 3.0F * s), quarter_width,
-            quarter_height};
+        const Gdiplus::RectF quarter = place(i);
         DrawHostFrame(graphics, quarter, host, animate, now_ms, s, 2.0F);
         DrawHostBars(graphics,
                      {quarter.X + 2.0F * s, quarter.Y + 2.0F * s, quarter.Width - 4.0F * s,
@@ -3788,32 +4260,30 @@ void DrawHostPanel(Gdiplus::Graphics& graphics, const Gdiplus::RectF& panel,
 // has, then four fixed places across the curves' span, each a host's name over
 // all of its bars for the records the reader has on. A host with nothing to
 // read says why over its empty tracks.
-void DrawHostsLane(Gdiplus::Graphics& graphics, const Gdiplus::RectF& row,
+void DrawHostsLane(Gdiplus::Graphics& graphics, const int opacity, const Gdiplus::RectF& row,
                    const compact::Placement& placed, const osd_hosts::View& view,
                    Gdiplus::Font& label_font, Gdiplus::FontFamily& family,
                    const std::uint64_t now_ms, const float s) {
     const bool animate = HostAnimations();
-    Gdiplus::SolidBrush background(Gdiplus::Color(12, 255, 255, 255));
+    Gdiplus::SolidBrush background(
+        Gdiplus::Color(compact::BackgroundAlpha(12, opacity), 255, 255, 255));
     graphics.FillRectangle(&background, row);
     // Same derived scale as DrawMetricLane, so the label and the places line
     // up with the lanes above.
     const float lane_scale = compact::LaneScale(row.Height);
     const auto label = compact::LaneLabelSpan(row.X, lane_scale);
-    const auto span = compact::LaneGraphSpan(row.X, row.Width, lane_scale);
     DrawText(graphics, CompactLabel(compact::Metric::Hosts),
              {label.x, row.Y, label.width, row.Height}, label_font, Accent(compact::Metric::Hosts),
              Gdiplus::StringAlignmentNear);
     if (view.shown.empty()) return;
-    const float gap = 4.0F * s;
-    const float width = (span.width - gap * 3.0F) / 4.0F;
     Gdiplus::Font name_font(&family, 9.0F * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::Font state_font(&family, 8.0F * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::Font letter_font(&family, tiny::kLetterEmDip * s, Gdiplus::FontStyleBold,
                               Gdiplus::UnitPixel);
     const auto metrics = osd_hosts::LaneMetrics(placed);
     for (std::size_t i = 0; i < 4 && i < view.shown.size(); ++i) {
-        const Gdiplus::RectF panel{span.x + static_cast<float>(i) * (width + gap), row.Y + 2.0F * s,
-                                   width, row.Height - 4.0F * s};
+        // The places the double-click reads too.
+        const Gdiplus::RectF panel = ToRect(host_view::LanePlace(ToBox(row), i, s));
         DrawHostPanel(graphics, panel, view.shown[i], metrics, name_font, state_font, &letter_font,
                       animate, now_ms, s);
     }
@@ -3824,14 +4294,15 @@ void DrawHostsLane(Gdiplus::Graphics& graphics, const Gdiplus::RectF& row,
 // and four across when the card spans both columns, as on the lane. Each
 // place carries all of its host's bars for the records the reader has on, with
 // their initials where the place is tall enough for them.
-void DrawHostsCard(Gdiplus::Graphics& graphics, const Gdiplus::RectF& card, const bool wide,
+void DrawHostsCard(Gdiplus::Graphics& graphics, const int opacity, const Gdiplus::RectF& card,
+                   const bool wide,
                    const compact::Placement& placed, const osd_hosts::View& view,
                    Gdiplus::Font& label_font, Gdiplus::Font& note_font, Gdiplus::FontFamily& family,
                    const bool animate, const std::uint64_t now_ms, const float s) {
     const Gdiplus::Color accent = Accent(compact::Metric::Hosts);
     Gdiplus::GraphicsPath path;
     AddRoundedRectangle(path, card, 3.0F * s);
-    Gdiplus::SolidBrush background(WithAlpha(accent, 15));
+    Gdiplus::SolidBrush background(WithAlpha(accent, compact::BackgroundAlpha(15, opacity)));
     Gdiplus::Pen border(WithAlpha(accent, 42), s);
     graphics.FillPath(&background, &path);
     graphics.DrawPath(&border, &path);
@@ -3845,30 +4316,14 @@ void DrawHostsCard(Gdiplus::Graphics& graphics, const Gdiplus::RectF& card, cons
                  WithAlpha(accent, 230), Gdiplus::StringAlignmentFar);
     }
     if (shown == 0) return;
-    const Gdiplus::RectF content{card.X + 4.0F * s, card.Y + 21.0F * s, card.Width - 8.0F * s,
-                                 card.Height - 25.0F * s};
-    const float gap = 4.0F * s;
     Gdiplus::Font name_font(&family, 9.0F * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::Font state_font(&family, 8.0F * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::Font letter_font(&family, tiny::kLetterEmDip * s, Gdiplus::FontStyleBold,
                               Gdiplus::UnitPixel);
     const auto metrics = osd_hosts::LaneMetrics(placed);
-    const auto place = [&](const std::size_t i) -> Gdiplus::RectF {
-        if (wide) {
-            const float width = (content.Width - gap * 3.0F) / 4.0F;
-            return {content.X + static_cast<float>(i) * (width + gap), content.Y, width,
-                    content.Height};
-        }
-        if (shown == 1) return content;
-        if (shown == 2) {
-            const float width = (content.Width - gap) / 2.0F;
-            return {content.X + static_cast<float>(i) * (width + gap), content.Y, width,
-                    content.Height};
-        }
-        const float width = (content.Width - gap) / 2.0F;
-        const float height = (content.Height - gap) / 2.0F;
-        return {content.X + static_cast<float>(i % 2) * (width + gap),
-                content.Y + static_cast<float>(i / 2) * (height + gap), width, height};
+    // The places the double-click reads too.
+    const auto place = [&](const std::size_t i) {
+        return ToRect(host_view::CardPlace(ToBox(card), wide, shown, i, s));
     };
     for (std::size_t i = 0; i < shown; ++i) {
         const Gdiplus::RectF panel = place(i);
@@ -3915,7 +4370,8 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
     Gdiplus::GraphicsPath panel_path;
     AddRoundedRectangle(panel_path, panel, 7.0F * s);
     Gdiplus::LinearGradientBrush panel_brush(panel,
-        Gdiplus::Color(220, 13, 28, 43), Gdiplus::Color(200, 8, 19, 31),
+        Gdiplus::Color(compact::PanelAlpha(220, background_opacity_), 13, 28, 43),
+        Gdiplus::Color(compact::PanelAlpha(200, background_opacity_), 8, 19, 31),
         Gdiplus::LinearGradientModeVertical);
     graphics.FillPath(&panel_brush, &panel_path);
     // Being moved: the outline lights up softly, so the window reads as lifted
@@ -3991,10 +4447,16 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
             L"遙測已恢復 · 圖表缺口已保留", L"Telemetry recovered · gap retained");
         status_color = Gdiplus::Color(255, 70, 210, 137);
     }
+    // Without an NVIDIA GPU there is no GPU telemetry to miss: having none is
+    // the expected state, not "No telemetry" in red, and the compact header
+    // says what the expanded one does.
+    const bool gpu_sourced = (unsourced_ & compact::kNvidiaRecords) == 0;
+    const bool no_gpu_data =
+        gpu_sourced && freshness.state == telemetry::FreshnessState::NoData;
     if (collapsed_) {
         const auto compact_status = compact::Resolve(visual_ == OsdVisual::Fault,
             protection_alert, freshness.state == telemetry::FreshnessState::Unavailable ||
-                freshness.state == telemetry::FreshnessState::NoData,
+                no_gpu_data,
             freshness.state == telemetry::FreshnessState::Delayed,
             visual_ == OsdVisual::Warning, visual_ == OsdVisual::Armed);
         switch (compact_status) {
@@ -4013,17 +4475,19 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
         case compact::Status::Monitoring:
             displayed_status = localization::Select(L"監控中", L"Monitoring"); break;
         case compact::Status::Initializing:
-            displayed_status = localization::Select(L"初始化中", L"Initializing"); break;
+            displayed_status = gpu_sourced
+                ? localization::Select(L"初始化中", L"Initializing")
+                : localization::Select(L"只監看", L"Monitoring only");
+            break;
         }
-        if ((protection_alert || visual_ == OsdVisual::Fault) &&
-            (stale || freshness.state == telemetry::FreshnessState::NoData)) {
+        if ((protection_alert || visual_ == OsdVisual::Fault) && (stale || no_gpu_data)) {
             displayed_status += localization::Select(L" · 過期", L" · stale");
         }
     }
     BOOL animations = FALSE;
     if (collapsed_) SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
     const bool attention = protection_alert || visual_ == OsdVisual::Fault ||
-        visual_ == OsdVisual::Warning || stale || freshness.state == telemetry::FreshnessState::NoData;
+        visual_ == OsdVisual::Warning || stale || no_gpu_data;
     Gdiplus::SolidBrush dot(Gdiplus::Color(
         compact::PulseAlpha(collapsed_ && attention, animations != FALSE, now_ms),
         status_color.GetR(), status_color.GetG(), status_color.GetB()));
@@ -4216,15 +4680,11 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
     const std::uint64_t end = freshness.latest_valid_ms.value_or(
         latest == nullptr ? now_ms : latest->monotonic_ms);
     const std::uint64_t start = end > kVisibleDurationMs ? end - kVisibleDurationMs : 0;
-    const telemetry::Sample* displayed_sample = nullptr;
-    if (freshness.latest_valid_ms) {
-        for (auto it = samples.rbegin(); it != samples.rend(); ++it) {
-            if (it->monotonic_ms == *freshness.latest_valid_ms) {
-                displayed_sample = &*it;
-                break;
-            }
-        }
-    }
+    // GPU readings from the newest GPU sample, CPU from its own newest one:
+    // without an NVIDIA GPU there is no GPU sample, and CPU must still show.
+    const std::optional<telemetry::Sample> reading =
+        telemetry::PresentationReading(samples, freshness, now_ms);
+    const telemetry::Sample* displayed_sample = reading ? &*reading : nullptr;
     const auto optional = [&](const MetricMember member) -> std::optional<double> {
         return displayed_sample == nullptr ? std::nullopt : displayed_sample->*member;
     };
@@ -4454,7 +4914,7 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
             // Hosts draws its own content: hosts, not a reading.
             if (placed.cells[static_cast<std::size_t>(slot)] == compact::Metric::Hosts) {
                 const auto origin = compact::CellOriginAt(grid, placed, slot);
-                DrawHostsCell(graphics,
+                DrawHostsCell(graphics, background_opacity_,
                               {origin.x, origin.y, cell_width, compact::kCellHeightDip * s}, placed,
                               hosts_, small_font, family, host_animations, now_ms, s);
                 continue;
@@ -4470,7 +4930,8 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
             // recognisable at a glance, which is the one thing the compact
             // dashboard exists to preserve; a brighter fill and a solid
             // border read as urgency while the record stays itself.
-            const BYTE fill_alpha = content.attention ? 46 : 15;
+            const BYTE fill_alpha =
+                compact::PlateAlpha(15, 46, content.attention, background_opacity_);
             const BYTE border_alpha = content.attention ? 190 : 42;
             Gdiplus::SolidBrush background(Gdiplus::Color(
                 fill_alpha, accent.GetR(), accent.GetG(), accent.GetB()));
@@ -4647,6 +5108,9 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
                 float_name(*record, spark_bounds, kAlertCellEmDip * s, accent);
             }
         }
+    } else if (host_view_peer_ && header != HeaderMode::GameClock) {
+        // Like Details, never in the game's copy.
+        DrawHostView(graphics, layout);
     } else if (details_record_ && header != HeaderMode::GameClock) {
         // The game's copy cannot be clicked, so it never shows a table it
         // could not close: it keeps the lanes or cards.
@@ -4691,18 +5155,29 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
             row_start + (row_height + 2.0F * s) * static_cast<float>(slot),
             row_width, row_height};
     };
+    // lane_row answers slot 0 for a record that is not placed, so a lane is
+    // drawn only for a placed record: without an NVIDIA GPU the GPU's records
+    // are not placed, and their lanes would otherwise land on the first one.
+    const auto lane_placed = [&](const compact::Metric metric) {
+        for (int i = 0; i < expanded_placed.count; ++i) {
+            if (expanded_placed.cells[static_cast<std::size_t>(i)] == metric) return true;
+        }
+        return false;
+    };
     const std::optional<double> temperature = optional(&telemetry::Sample::temperature_c);
     const std::wstring temperature_maximum = maximum_temperature
         ? localization::Format(L"最高 {:.0f} °C", L"max {:.0f} °C",
                                *maximum_temperature) : L"";
-    DrawMetricLane(graphics, samples, start, end,
-        lane_row(compact::Metric::Temperature),
-        std::wstring(localization::Select(L"溫度", L"Temp")),
-        FormatMetric(temperature, L" °C"),
-        kAccentTemperature, compact::kTemperatureAxisBottomC, compact::kTemperatureAxisTopC,
-        &telemetry::Sample::temperature_c, label_font, value_font,
-        presentation_gaps, true,
-        static_cast<double>(trigger_temperature_c_), temperature_maximum, stale);
+    if (lane_placed(compact::Metric::Temperature)) {
+        DrawMetricLane(graphics, background_opacity_, samples, start, end,
+            lane_row(compact::Metric::Temperature),
+            std::wstring(localization::Select(L"溫度", L"Temp")),
+            FormatMetric(temperature, L" °C"),
+            kAccentTemperature, compact::kTemperatureAxisBottomC, compact::kTemperatureAxisTopC,
+            &telemetry::Sample::temperature_c, label_font, value_font,
+            presentation_gaps, true,
+            static_cast<double>(trigger_temperature_c_), temperature_maximum, stale);
+    }
 
     const double power_maximum = compact::PowerAxisTop(maximum_power_w_, safe_power_w_);
     std::wstring power_value =
@@ -4710,14 +5185,16 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
     if (current_power_limit_w_) {
         power_value += std::format(L" ({:.0f} W)", *current_power_limit_w_);
     }
-    DrawMetricLane(graphics, samples, start, end,
-        lane_row(compact::Metric::Power),
-        std::wstring(localization::Select(L"功率", L"Power")),
-        power_value,
-        kAccentPower, 0.0, power_maximum,
-        &telemetry::Sample::power_w, label_font, value_font,
-        presentation_gaps, false,
-        static_cast<double>(safe_power_w_), {}, stale);
+    if (lane_placed(compact::Metric::Power)) {
+        DrawMetricLane(graphics, background_opacity_, samples, start, end,
+            lane_row(compact::Metric::Power),
+            std::wstring(localization::Select(L"功率", L"Power")),
+            power_value,
+            kAccentPower, 0.0, power_maximum,
+            &telemetry::Sample::power_w, label_font, value_font,
+            presentation_gaps, false,
+            static_cast<double>(safe_power_w_), {}, stale);
+    }
     const std::optional<double> vram_percent =
         optional(&telemetry::Sample::vram_utilization_percent);
     const std::optional<double> vram_used_gib =
@@ -4729,21 +5206,25 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
     const std::wstring vram_maximum = maximum_vram_percent
         ? localization::Format(L"最高 {:.0f}%", L"max {:.0f}%",
                                *maximum_vram_percent) : L"";
-    DrawMetricLane(graphics, samples, start, end,
-        lane_row(compact::Metric::Vram),
-        L"VRAM %", vram_value,
-        kAccentVram, 0.0, 100.0,
-        &telemetry::Sample::vram_utilization_percent, label_font, value_font,
-        presentation_gaps, false,
-        std::nullopt, vram_maximum, stale);
-    DrawMetricLane(graphics, samples, start, end,
-        lane_row(compact::Metric::Gpu),
-        L"GPU %", FormatMetric(optional(&telemetry::Sample::gpu_utilization_percent), L"%"),
-        kAccentGpu, 0.0, 100.0,
-        &telemetry::Sample::gpu_utilization_percent, label_font, value_font,
-        presentation_gaps, false,
-        std::nullopt, {}, stale);
-    DrawMetricLane(graphics, samples, start, end,
+    if (lane_placed(compact::Metric::Vram)) {
+        DrawMetricLane(graphics, background_opacity_, samples, start, end,
+            lane_row(compact::Metric::Vram),
+            L"VRAM %", vram_value,
+            kAccentVram, 0.0, 100.0,
+            &telemetry::Sample::vram_utilization_percent, label_font, value_font,
+            presentation_gaps, false,
+            std::nullopt, vram_maximum, stale);
+    }
+    if (lane_placed(compact::Metric::Gpu)) {
+        DrawMetricLane(graphics, background_opacity_, samples, start, end,
+            lane_row(compact::Metric::Gpu),
+            L"GPU %", FormatMetric(optional(&telemetry::Sample::gpu_utilization_percent), L"%"),
+            kAccentGpu, 0.0, 100.0,
+            &telemetry::Sample::gpu_utilization_percent, label_font, value_font,
+            presentation_gaps, false,
+            std::nullopt, {}, stale);
+    }
+    DrawMetricLane(graphics, background_opacity_, samples, start, end,
         lane_row(compact::Metric::Cpu),
         L"CPU %", FormatMetric(optional(&telemetry::Sample::cpu_utilization_percent), L"%"),
         kAccentCpu, 0.0, 100.0,
@@ -4770,7 +5251,8 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
         const auto ram_label = compact::LaneLabelSpan(ram_row.X, ram_scale);
         const auto ram_graph =
             compact::LaneGraphSpan(ram_row.X, ram_row.Width, ram_scale);
-        Gdiplus::SolidBrush background(Gdiplus::Color(12, 255, 255, 255));
+        Gdiplus::SolidBrush background(
+            Gdiplus::Color(compact::BackgroundAlpha(12, background_opacity_), 255, 255, 255));
         graphics.FillRectangle(&background, ram_row);
         DrawText(graphics, L"RAM",
             {ram_label.x, ram_row.Y, ram_label.width, ram_row.Height},
@@ -4796,7 +5278,8 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
         const auto net_label = compact::LaneLabelSpan(net_row.X, net_scale);
         const auto net_graph =
             compact::LaneGraphSpan(net_row.X, net_row.Width, net_scale);
-        Gdiplus::SolidBrush background(Gdiplus::Color(12, 255, 255, 255));
+        Gdiplus::SolidBrush background(
+            Gdiplus::Color(compact::BackgroundAlpha(12, background_opacity_), 255, 255, 255));
         graphics.FillRectangle(&background, net_row);
         const double peak =
             net_history_ == nullptr ? 0.0 : net_history_->PeakWithin(start, end);
@@ -4859,7 +5342,8 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
         const auto fps_label = compact::LaneLabelSpan(fps_row.X, fps_scale);
         const auto fps_graph =
             compact::LaneGraphSpan(fps_row.X, fps_row.Width, fps_scale);
-        Gdiplus::SolidBrush background(Gdiplus::Color(12, 255, 255, 255));
+        Gdiplus::SolidBrush background(
+            Gdiplus::Color(compact::BackgroundAlpha(12, background_opacity_), 255, 255, 255));
         graphics.FillRectangle(&background, fps_row);
         DrawText(graphics, L"FPS",
             {fps_label.x, fps_row.Y, fps_label.width, fps_row.Height},
@@ -4911,7 +5395,8 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
     }
 
     if (hosts_enabled_) {
-        DrawHostsLane(graphics, lane_row(compact::Metric::Hosts), expanded_placed, hosts_,
+        DrawHostsLane(graphics, background_opacity_, lane_row(compact::Metric::Hosts),
+                      expanded_placed, hosts_,
                       label_font, family, now_ms, s);
     }
 
@@ -4920,7 +5405,7 @@ void OsdOverlay::DrawSurface(Gdiplus::Graphics& graphics, const Layout& layout,
     // scale, never from LaneScale, for the reason given at the play time.
     for (const compact::Metric metric : {compact::Metric::Vram, compact::Metric::Gpu,
                                          compact::Metric::Cpu, compact::Metric::Ram}) {
-        if (metric == compact::Metric::Ram && !ram_enabled_) continue;
+        if (!lane_placed(metric)) continue;
         const Gdiplus::RectF row = lane_row(metric);
         const float lane_scale = compact::LaneScale(row.Height);
         const auto graph = compact::LaneGraphSpan(row.X, row.Width, lane_scale);
@@ -4977,7 +5462,8 @@ void OsdOverlay::DrawCards(Gdiplus::Graphics& graphics, const Layout& layout,
         const compact::CardBox box = compact::CardAt(slot, placed.count, width_dip, height_dip);
         const Gdiplus::RectF card{box.x * s, box.y * s, box.width * s, box.height * s};
         if (metric == compact::Metric::Hosts) {
-            DrawHostsCard(graphics, card, box.width > width_dip / 2.0F, placed, hosts_, label_font,
+            DrawHostsCard(graphics, background_opacity_, card, box.width > width_dip / 2.0F,
+                          placed, hosts_, label_font,
                           note_font, family, animate, now_ms, s);
             continue;
         }
@@ -5063,7 +5549,8 @@ void OsdOverlay::DrawCards(Gdiplus::Graphics& graphics, const Layout& layout,
         // The frame, as a compact cell's.
         Gdiplus::GraphicsPath path;
         AddRoundedRectangle(path, card, 3.0F * s);
-        Gdiplus::SolidBrush background(WithAlpha(accent, attention ? 46 : 15));
+        Gdiplus::SolidBrush background(
+            WithAlpha(accent, compact::PlateAlpha(15, 46, attention, background_opacity_)));
         Gdiplus::Pen border(WithAlpha(accent, attention ? 190 : 42), s);
         graphics.FillPath(&background, &path);
         graphics.DrawPath(&border, &path);
@@ -5218,12 +5705,18 @@ std::wstring_view NameHeading(const details::NameView view) {
 }
 
 // The word on a column's action.
-std::wstring_view DetailsActionLabel(const details::Action action) {
+std::wstring_view DetailsActionLabel(const details::Action action, const bool armed) {
+    // Armed, End and Force ask the one question a second press answers.
+    if (armed && details::Ends(action)) return localization::Select(L"確定？", L"Sure?");
     switch (action) {
         case details::Action::Reclaim:
             return localization::Select(L"回收", L"Reclaim");
         case details::Action::Latency:
             return localization::Select(L"測延遲", L"Latency");
+        case details::Action::End:
+            return localization::Select(L"結束", L"End");
+        case details::Action::Force:
+            return localization::Select(L"強制", L"Force");
         case details::Action::None:
             break;
     }
@@ -5251,12 +5744,15 @@ void DrawDetailsBack(Gdiplus::Graphics& graphics, const Gdiplus::RectF& box, con
 
 // The action at the title's end: a word on a plate outlined in the column's
 // accent, so it reads as something the column does rather than a way out.
+// Ending a process is outlined in red instead, and an armed control is filled
+// with it.
 void DrawDetailsAction(Gdiplus::Graphics& graphics, const Gdiplus::RectF& box,
                        const std::wstring_view label, const Gdiplus::Color accent,
-                       Gdiplus::Font& font, const float s) {
+                       Gdiplus::Font& font, const float s, const BYTE fill_alpha = 46) {
     Gdiplus::GraphicsPath plate;
     AddRoundedRectangle(plate, box, 3.0F * s);
-    Gdiplus::SolidBrush fill(Gdiplus::Color(46, accent.GetR(), accent.GetG(), accent.GetB()));
+    Gdiplus::SolidBrush fill(
+        Gdiplus::Color(fill_alpha, accent.GetR(), accent.GetG(), accent.GetB()));
     graphics.FillPath(&fill, &plate);
     Gdiplus::Pen edge(Gdiplus::Color(200, accent.GetR(), accent.GetG(), accent.GetB()), 1.0F * s);
     graphics.DrawPath(&edge, &plate);
@@ -5374,7 +5870,454 @@ void DrawNameWithCount(Gdiplus::Graphics& graphics, const std::wstring& name,
               font, count_color);
 }
 
+// The Host View's verdict colours: the dashboard's green, amber and red, and a
+// grey for a host that cannot be assessed.
+Gdiplus::Color VerdictColor(const host_view::Verdict verdict) {
+    switch (verdict) {
+        case host_view::Verdict::Normal:
+            return Gdiplus::Color(255, 75, 214, 139);
+        case host_view::Verdict::Attention:
+            return Gdiplus::Color(255, 255, 184, 72);
+        case host_view::Verdict::Alert:
+            return Gdiplus::Color(255, 255, 91, 94);
+        case host_view::Verdict::Unknown:
+            break;
+    }
+    return Gdiplus::Color(255, 150, 162, 178);
+}
+
+// The verdict as a shape as well as a colour, so it reads without colour: a
+// dot, a triangle, a crossed dot, a ring. In pixels.
+void DrawVerdictMark(Gdiplus::Graphics& graphics, const host_view::Verdict verdict, const float cx,
+                     const float cy, const float d, const float s) {
+    const Gdiplus::Color color = VerdictColor(verdict);
+    Gdiplus::SolidBrush fill(color);
+    const Gdiplus::Color ink(255, 28, 32, 40);
+    const float r = d / 2.0F;
+    switch (verdict) {
+        case host_view::Verdict::Normal:
+            graphics.FillEllipse(&fill, cx - r, cy - r, d, d);
+            break;
+        case host_view::Verdict::Attention: {
+            const Gdiplus::PointF corners[]{{cx, cy - r * 1.05F},
+                                            {cx + r * 1.1F, cy + r * 0.85F},
+                                            {cx - r * 1.1F, cy + r * 0.85F}};
+            graphics.FillPolygon(&fill, corners, 3);
+            Gdiplus::Pen bar(ink, 1.3F * s);
+            graphics.DrawLine(&bar, cx, cy - r * 0.35F, cx, cy + r * 0.25F);
+            Gdiplus::SolidBrush dot(ink);
+            graphics.FillEllipse(&dot, cx - 0.65F * s, cy + r * 0.45F, 1.3F * s, 1.3F * s);
+            break;
+        }
+        case host_view::Verdict::Alert: {
+            graphics.FillEllipse(&fill, cx - r, cy - r, d, d);
+            Gdiplus::Pen cross(ink, 1.4F * s);
+            cross.SetStartCap(Gdiplus::LineCapRound);
+            cross.SetEndCap(Gdiplus::LineCapRound);
+            const float a = r * 0.42F;
+            graphics.DrawLine(&cross, cx - a, cy - a, cx + a, cy + a);
+            graphics.DrawLine(&cross, cx - a, cy + a, cx + a, cy - a);
+            break;
+        }
+        case host_view::Verdict::Unknown: {
+            Gdiplus::Pen ring(color, 1.4F * s);
+            graphics.DrawEllipse(&ring, cx - r + 0.7F * s, cy - r + 0.7F * s, d - 1.4F * s,
+                                 d - 1.4F * s);
+            break;
+        }
+    }
+}
+
+// The pager: one pill with a filled triangle at each end and the place
+// between, unlike back's stroked chevron on its own plate.
+void DrawPager(Gdiplus::Graphics& graphics, const Gdiplus::RectF& box, const std::wstring& text,
+               Gdiplus::Font& font, const float s) {
+    Gdiplus::GraphicsPath plate;
+    AddRoundedRectangle(plate, box, box.Height / 2.0F);
+    Gdiplus::SolidBrush fill(Gdiplus::Color(30, 203, 215, 231));
+    graphics.FillPath(&fill, &plate);
+    Gdiplus::Pen edge(Gdiplus::Color(70, 203, 215, 231), 1.0F * s);
+    graphics.DrawPath(&edge, &plate);
+    Gdiplus::SolidBrush ink(Gdiplus::Color(235, 224, 235, 248));
+    const float cy = box.Y + box.Height / 2.0F;
+    const float h = 3.6F * s;
+    const float lx = box.X + 9.0F * s;
+    const float rx = box.GetRight() - 9.0F * s;
+    const Gdiplus::PointF left[]{
+        {lx - h * 0.6F, cy}, {lx + h * 0.6F, cy - h}, {lx + h * 0.6F, cy + h}};
+    const Gdiplus::PointF right[]{
+        {rx + h * 0.6F, cy}, {rx - h * 0.6F, cy - h}, {rx - h * 0.6F, cy + h}};
+    graphics.FillPolygon(&ink, left, 3);
+    graphics.FillPolygon(&ink, right, 3);
+    DrawText(graphics, text, box, font, Gdiplus::Color(245, 245, 248, 252),
+             Gdiplus::StringAlignmentCenter);
+}
+
+std::wstring HostRecordLabel(const compact::Metric metric) {
+    switch (metric) {
+        case compact::Metric::Temperature:
+            return std::wstring(localization::Select(L"溫度", L"Temp"));
+        case compact::Metric::Power:
+            return std::wstring(localization::Select(L"功率", L"Power"));
+        case compact::Metric::Vram:
+            return L"VRAM %";
+        case compact::Metric::Gpu:
+            return L"GPU %";
+        case compact::Metric::Cpu:
+            return L"CPU %";
+        case compact::Metric::Ram:
+            return L"RAM";
+        case compact::Metric::Fps:
+            return L"FPS";
+        case compact::Metric::Network:
+            return std::wstring(localization::Select(L"網路", L"NET"));
+        case compact::Metric::Hosts:
+            break;
+    }
+    return {};
+}
+
+std::wstring HostRecordValue(const compact::Metric metric, const peer::RecordState& record) {
+    if (!record.value) return L"—";
+    const float value = *record.value;
+    switch (metric) {
+        case compact::Metric::Temperature:
+            return std::format(L"{:.0f} °C", value);
+        case compact::Metric::Power:
+            return std::format(L"{:.0f} W", value);
+        case compact::Metric::Fps:
+            return std::format(L"{:.1f}", value);
+        case compact::Metric::Network: {
+            constexpr double kMiB = 1024.0 * 1024.0;
+            const double sent = record.value2 ? *record.value2 : 0.0;
+            return std::format(L"{:.1f}↓ {:.1f}↑", value / kMiB, sent / kMiB);
+        }
+        default:
+            break;
+    }
+    return std::format(L"{:.0f}%", value);
+}
+
+// One line of pieces, left to right, each in its own face and colour.
+struct Piece {
+    std::wstring text;
+    Gdiplus::Font* font;
+    Gdiplus::Color color;
+};
+
+void DrawPieces(Gdiplus::Graphics& graphics, const std::vector<Piece>& pieces, float x,
+                const float y, const float right, const float height) {
+    for (const Piece& piece : pieces) {
+        if (x >= right) break;
+        DrawPlain(graphics, piece.text, {x, y, right - x, height}, *piece.font, piece.color);
+        x += TextWidth(graphics, piece.text, *piece.font);
+    }
+}
+
 }  // namespace
+
+// One paired host's page, in dip like Details: the title with back, the host
+// and the pager; a chip for every paired host; its link, how it reads, its
+// version; then the last state it sent, one bar a record the reader has
+// placed, grey when the host is no longer heard.
+void OsdOverlay::DrawHostView(Gdiplus::Graphics& graphics, const Layout& layout) const {
+    if (!host_view_peer_ || hosts_.all.empty()) return;
+    const float s = layout.scale;
+    const std::size_t count = hosts_.all.size();
+    const std::size_t current = host_view::IndexOf(hosts_.all, *host_view_peer_);
+    const host_view::Host& host = hosts_.all[current];
+    const host_view::Assessment assessment = host_view::Assess(host);
+    const Gdiplus::Color verdict_color = VerdictColor(assessment.verdict);
+    const bool present = host.Present();
+    const peer::HostState* state = host.state ? &*host.state : nullptr;
+    const auto g = host_view::MakeGeometry(static_cast<float>(layout.width) / s,
+                                           static_cast<float>(layout.height) / s, count);
+    const auto px = [s](const float x, const float y, const float w, const float h) {
+        return Gdiplus::RectF(x * s, y * s, w * s, h * s);
+    };
+    const auto rect = [s](const host_view::Box& box) {
+        return Gdiplus::RectF(box.x * s, box.y * s, box.width * s, box.height * s);
+    };
+
+    const Gdiplus::Color white(245, 245, 248, 252);
+    const Gdiplus::Color muted(170, 205, 214, 226);
+    const Gdiplus::Color gone = VerdictColor(host_view::Verdict::Unknown);
+    const Gdiplus::Color amber = VerdictColor(host_view::Verdict::Attention);
+    const Gdiplus::Color red = VerdictColor(host_view::Verdict::Alert);
+
+    Gdiplus::FontFamily family(L"Segoe UI");
+    const auto face = [&](const float em_dip, const INT style) {
+        return Gdiplus::Font(&family, em_dip * s, style, Gdiplus::UnitPixel);
+    };
+    Gdiplus::Font title_font = face(details::kTitleEmDip, Gdiplus::FontStyleBold);
+    Gdiplus::Font pager_font = face(10.5F, Gdiplus::FontStyleBold);
+    Gdiplus::Font body_font = face(11.5F, Gdiplus::FontStyleRegular);
+    Gdiplus::Font body_bold = face(11.5F, Gdiplus::FontStyleBold);
+    Gdiplus::Font note_font = face(10.0F, Gdiplus::FontStyleRegular);
+    Gdiplus::Font heading_font = face(details::kHeadingEmDip, Gdiplus::FontStyleBold);
+    Gdiplus::Font record_font = face(12.0F, Gdiplus::FontStyleBold);
+    Gdiplus::Font value_font = face(12.5F, Gdiplus::FontStyleBold);
+
+    const Gdiplus::TextRenderingHint hint = graphics.GetTextRenderingHint();
+    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+
+    // The title.
+    DrawDetailsBack(graphics, rect(g.back), s);
+    DrawPager(graphics, rect(g.pager), std::format(L"{} / {}", current + 1, count), pager_font, s);
+    DrawVerdictMark(graphics, assessment.verdict, (g.title.x + 5.5F) * s,
+                    (g.title.y + g.title.height / 2.0F) * s, 11.0F * s, s);
+    DrawPlain(
+        graphics, host.name,
+        px(g.title.x + 16.0F, g.title.y, std::max(0.0F, g.title.width - 16.0F), g.title.height),
+        title_font, white);
+
+    // The strip: every paired host, in the reader's order, as it reads.
+    for (std::size_t i = 0; i < count; ++i) {
+        const host_view::Verdict verdict = host_view::Assess(hosts_.all[i]).verdict;
+        const Gdiplus::Color color = VerdictColor(verdict);
+        const bool here = i == current;
+        const Gdiplus::RectF box = rect(host_view::ChipAt(g, i, here));
+        Gdiplus::GraphicsPath path;
+        AddRoundedRectangle(path, box, box.Height / 2.0F);
+        if (verdict == host_view::Verdict::Unknown) {
+            Gdiplus::Pen ring(WithAlpha(color, here ? 255 : 170), 1.2F * s);
+            graphics.DrawPath(&ring, &path);
+        } else {
+            Gdiplus::SolidBrush brush(WithAlpha(color, here ? 255 : 150));
+            graphics.FillPath(&brush, &path);
+        }
+        if (here) {
+            Gdiplus::RectF outer = box;
+            outer.Inflate(1.6F * s, 1.6F * s);
+            Gdiplus::GraphicsPath outline;
+            AddRoundedRectangle(outline, outer, outer.Height / 2.0F);
+            Gdiplus::Pen edge(Gdiplus::Color(235, 245, 248, 252), 1.2F * s);
+            graphics.DrawPath(&edge, &outline);
+        }
+    }
+
+    const float label_width =
+        localization::Current() == localization::UiLanguage::English ? 44.0F : 32.0F;
+    const float label_x = g.left + 4.0F;
+    const float value_x = label_x + label_width + 13.0F;
+    const float line = 17.0F;
+    const float second = 14.0F;
+    const auto label = [&](const std::wstring_view text, const float at) {
+        DrawPlain(graphics, std::wstring(text), px(label_x, at, label_width, line), heading_font,
+                  muted);
+    };
+    float y = g.body_top;
+
+    // The link.
+    {
+        label(localization::Select(L"連線", L"Link"), y);
+        host_view::Verdict shape = host_view::Verdict::Normal;
+        Gdiplus::Color color = VerdictColor(shape);
+        std::wstring presence;
+        std::wstring after;
+        switch (host.presence) {
+            case peer::Presence::Online:
+                presence = localization::Select(L"在線", L"Online");
+                if (host.heard_for_s) {
+                    after = localization::Format(L" · 已連線 {}", L" · connected {}",
+                                                 host_view::Duration(*host.heard_for_s));
+                }
+                break;
+            case peer::Presence::Dim:
+                shape = host_view::Verdict::Attention;
+                color = amber;
+                presence = localization::Format(L"延遲 {} 秒", L"Late {} s", host.silent_s);
+                break;
+            case peer::Presence::Lost:
+                shape = host_view::Verdict::Alert;
+                color = red;
+                presence = localization::Format(L"失聯 {}", L"Lost {}",
+                                                host_view::Duration(host.silent_s));
+                after = localization::Select(L" · 沒有告別", L" · no goodbye");
+                break;
+            case peer::Presence::Offline:
+                shape = host_view::Verdict::Unknown;
+                color = gone;
+                presence = localization::Select(L"離線", L"Offline");
+                if (host.goodbye_clock_s) {
+                    after = localization::Format(L" · {} 告別", L" · goodbye at {}",
+                                                 host_view::ClockText(*host.goodbye_clock_s));
+                }
+                break;
+            case peer::Presence::NotHeard:
+                shape = host_view::Verdict::Unknown;
+                color = gone;
+                presence = localization::Select(L"還沒收到", L"Not heard yet");
+                break;
+        }
+        DrawVerdictMark(graphics, shape, (value_x - 8.5F) * s, (y + line / 2.0F) * s, 8.0F * s, s);
+        DrawPieces(graphics, {{presence, &body_bold, color}, {after, &body_font, muted}},
+                   value_x * s, y * s, g.right * s, line * s);
+        y += line;
+        std::wstring detail =
+            host.endpoint ? host_view::EndpointText(*host.endpoint)
+                          : std::wstring(localization::Select(L"還不知道位址", L"No address yet"));
+        if (present) {
+            const std::uint64_t ago = std::max<std::uint64_t>(host.silent_s, 1);
+            detail += localization::Format(L" · 最後收到 {} 秒前", L" · last heard {} s ago", ago);
+        } else if (host.last_clock_s) {
+            detail += localization::Format(L" · 最後收到 {}", L" · last heard {}",
+                                           host_view::ClockText(*host.last_clock_s));
+        }
+        DrawPlain(graphics, detail, px(value_x, y, g.right - value_x, second), note_font, muted);
+        y += second + 6.0F;
+    }
+
+    // How it reads: the verdict and why, on a plate in its colour.
+    {
+        const float top = y;
+        const bool quiet = assessment.verdict == host_view::Verdict::Normal;
+        const float plate_height =
+            5.0F + line + static_cast<float>(assessment.reasons.size()) * line + 4.0F;
+        Gdiplus::GraphicsPath plate;
+        AddRoundedRectangle(plate, px(g.left, top, g.right - g.left, plate_height), 3.0F * s);
+        Gdiplus::SolidBrush tint(WithAlpha(verdict_color, quiet ? 16 : 26));
+        graphics.FillPath(&tint, &plate);
+        Gdiplus::Pen edge(WithAlpha(verdict_color, quiet ? 60 : 110), 1.0F * s);
+        graphics.DrawPath(&edge, &plate);
+        y += 5.0F;
+        label(localization::Select(L"評估", L"Health"), y);
+        DrawVerdictMark(graphics, assessment.verdict, (value_x - 8.5F) * s, (y + line / 2.0F) * s,
+                        9.0F * s, s);
+        DrawPlain(graphics, assessment.badge, px(value_x, y, g.right - value_x, line), body_bold,
+                  verdict_color);
+        y += line;
+        for (const std::wstring& reason : assessment.reasons) {
+            DrawPlain(graphics, reason, px(value_x, y, g.right - value_x - 4.0F, line), body_font,
+                      white);
+            y += line;
+        }
+        y = top + plate_height + 6.0F;
+    }
+
+    // The version, against this machine's.
+    {
+        label(localization::Select(L"版本", L"Version"), y);
+        std::vector<Piece> pieces;
+        if (state != nullptr) {
+            const auto& version = state->version;
+            const auto& own = hosts_.own_version;
+            pieces.push_back({host_view::VersionText(version), &body_bold, white});
+            if (version == own) {
+                pieces.push_back(
+                    {std::wstring(localization::Select(L" · 與本機相同", L" · same as here")),
+                     &body_font, muted});
+            } else if (version < own) {
+                pieces.push_back(
+                    {localization::Format(L" · 比本機舊（{}）", L" · older than here ({})",
+                                          host_view::VersionText(own)),
+                     &body_font, amber});
+            } else {
+                pieces.push_back(
+                    {std::wstring(localization::Select(L" · 比本機新", L" · newer than here")),
+                     &body_font, muted});
+            }
+            if (host.updating) {
+                pieces.push_back({std::wstring(localization::Select(L" · 更新中", L" · updating")),
+                                  &body_font, muted});
+            } else if (host.source_newer) {
+                pieces.push_back({localization::Format(L" · 來源有 {}", L" · {} at its source",
+                                                       host_view::VersionText(*host.source_newer)),
+                                  &body_font, muted});
+            }
+        } else {
+            pieces.push_back(
+                {std::wstring(localization::Select(L"不知道", L"Unknown")), &body_font, muted});
+        }
+        DrawPieces(graphics, pieces, value_x * s, y * s, g.right * s, line * s);
+        y += line + 6.0F;
+    }
+
+    // The readings' heading.
+    {
+        std::wstring heading(localization::Select(L"讀值", L"Readings"));
+        std::wstring note;
+        if (state != nullptr && !present && host.last_clock_s) {
+            heading = localization::Format(L"最後讀值 · {}", L"Last readings · {}",
+                                           host_view::ClockText(*host.last_clock_s));
+            if (host.presence == peer::Presence::Lost) {
+                note = localization::Format(L"失聯 {}", L"lost {}",
+                                            host_view::Duration(host.silent_s));
+            }
+        }
+        DrawPlain(graphics, heading, px(label_x, y, g.right - label_x, 15.0F), heading_font, muted);
+        if (!note.empty()) {
+            DrawText(graphics, note, px(g.left, y, g.right - g.left - 4.0F, 15.0F), note_font, red,
+                     Gdiplus::StringAlignmentFar);
+        }
+        y += 16.0F;
+    }
+
+    if (state == nullptr) {
+        DrawText(graphics,
+                 std::wstring(localization::Select(L"還沒有任何讀值", L"No readings yet")),
+                 px(g.left, y, g.right - g.left, std::max(30.0F, g.bottom - y)), body_font, muted,
+                 Gdiplus::StringAlignmentCenter);
+        graphics.SetTextRenderingHint(hint);
+        return;
+    }
+
+    // One row a record the reader has placed: label, value, and the bar the
+    // host's own Tiny draws, with its tick.
+    const std::vector<compact::Metric> metrics = osd_hosts::LaneMetrics(CurrentPlacement());
+    const float rows = static_cast<float>(std::max<std::size_t>(metrics.size(), 1));
+    const float row_height = std::clamp((g.bottom - y) / rows, 18.0F, 38.0F);
+    const float label_span = 68.0F;
+    const float value_span = 70.0F;
+    const float bar_x = g.left + label_span + value_span + 10.0F;
+    const float bar_width = std::max(0.0F, g.right - 6.0F - bar_x);
+    for (const compact::Metric metric : metrics) {
+        const peer::Record which = hosts::ToWire(metric);
+        const peer::RecordState& record = state->records[static_cast<std::size_t>(which)];
+        const bool raised = host_view::ShowsRaised(which, record);
+        const float h = row_height - 2.0F;
+        Gdiplus::SolidBrush plate(
+            Gdiplus::Color(compact::BackgroundAlpha(12, background_opacity_), 255, 255, 255));
+        graphics.FillRectangle(&plate, px(g.left, y, g.right - g.left, h));
+        const bool has = record.value.has_value() || record.level.has_value();
+        const Gdiplus::Color accent = present ? Accent(metric) : gone;
+        DrawText(graphics, HostRecordLabel(metric), px(g.left + 6.0F, y, label_span - 6.0F, h),
+                 record_font, has ? accent : WithAlpha(accent, 120), Gdiplus::StringAlignmentNear);
+        DrawText(graphics, HostRecordValue(metric, record),
+                 px(g.left + label_span, y, value_span, h), value_font,
+                 present && has ? white : muted, Gdiplus::StringAlignmentFar);
+        const float track_height = std::min(9.0F, h * 0.34F);
+        const float track_y = y + (h - track_height) / 2.0F;
+        const Gdiplus::RectF track = px(bar_x, track_y, bar_width, track_height);
+        Gdiplus::GraphicsPath track_path;
+        AddRoundedRectangle(track_path, track, track.Height / 2.0F);
+        Gdiplus::SolidBrush track_fill(WithAlpha(accent, 30));
+        graphics.FillPath(&track_fill, &track_path);
+        if (record.level) {
+            const float level = std::clamp(*record.level, 0.0F, 1.0F);
+            const Gdiplus::RectF filled =
+                px(bar_x, track_y, std::max(track_height, level * bar_width), track_height);
+            Gdiplus::GraphicsPath fill_path;
+            AddRoundedRectangle(fill_path, filled, filled.Height / 2.0F);
+            Gdiplus::Color ink = WithAlpha(accent, raised ? 245 : 170);
+            if (!present) ink = WithAlpha(gone, 130);
+            Gdiplus::SolidBrush fill(ink);
+            graphics.FillPath(&fill, &fill_path);
+            if (raised && present) {
+                Gdiplus::Pen outline(WithAlpha(accent, 235), 1.0F * s);
+                graphics.DrawPath(&outline, &track_path);
+            }
+        }
+        if (record.tick) {
+            const float tick_x = bar_x + std::clamp(*record.tick, 0.0F, 1.0F) * bar_width;
+            Gdiplus::Pen tick(Gdiplus::Color(present ? 210 : 120, 235, 240, 248), 1.3F * s);
+            graphics.DrawLine(&tick, tick_x * s, (track_y - 3.0F) * s, tick_x * s,
+                              (track_y + track_height + 3.0F) * s);
+        }
+        y += row_height;
+    }
+    graphics.SetTextRenderingHint(hint);
+}
 
 // Task Manager's Processes tab at the OSD's size: one row an app, its five
 // figures each shaded by its share of the whole, sorted by the column Details
@@ -5405,19 +6348,31 @@ void OsdOverlay::DrawDetails(Gdiplus::Graphics& graphics, const Layout& layout,
     Gdiplus::Font footer_font = face(details::kFooterEmDip, Gdiplus::FontStyleRegular);
     Gdiplus::Font action_font = face(details::kActionEmDip, Gdiplus::FontStyleBold);
 
-    // The title: back at its start, the column's action at its end when it
-    // has one, the column and its own reading between.
+    // The title: back at its start, the control at its end when there is one
+    // -- the selection's End or Force, else the column's own action -- the
+    // column and its own reading between.
     DrawDetailsBack(graphics, px(geometry.back), s);
-    if (const auto action = details::ActionOf(sort); action != details::Action::None) {
-        DrawDetailsAction(graphics, px(geometry.action), DetailsActionLabel(action), sort_accent,
-                          action_font, s);
+    const details::Action control = DetailsControl();
+    if (control != details::Action::None) {
+        const bool ends = details::Ends(control);
+        const bool armed = ends && details_armed_until_ != 0;
+        Gdiplus::Color accent = sort_accent;
+        BYTE fill_alpha = 46;
+        if (ends && end_job_.Busy()) {
+            // A job still running from before: one at a time.
+            accent = muted;
+        } else if (ends) {
+            accent = Gdiplus::Color(255, 255, 91, 94);
+            if (armed) fill_alpha = 170;
+        }
+        DrawDetailsAction(graphics, px(geometry.action), DetailsActionLabel(control, armed), accent,
+                          action_font, s, fill_alpha);
     }
     const std::wstring label = DetailsLabel(sort);
     Gdiplus::RectF title = px(geometry.title);
-    // Without an action its place is the title's: the reading ends at the
+    // Without a control its place is the title's: the reading ends at the
     // margin instead of short of an empty space.
-    if (details::ActionOf(sort) == details::Action::None)
-        title.Width = px(geometry.action).GetRight() - title.X;
+    if (control == details::Action::None) title.Width = px(geometry.action).GetRight() - title.X;
     DrawRuns(graphics,
              {{label, sort_accent},
               {std::wstring(localization::Select(L" · 前 10 名", L" · Top 10")), white}},
@@ -5500,8 +6455,8 @@ void OsdOverlay::DrawDetails(Gdiplus::Graphics& graphics, const Layout& layout,
         empty = localization::Select(L"無法啟動網路追蹤：需要系統管理員權限",
                                      L"No network trace: it needs Administrator");
     } else if ((table->available & bit) == 0) {
-        empty = localization::Select(L"沒有 GPU 計數器：需要恰好一張 NVIDIA 顯示卡",
-                                     L"No GPU counters: needs exactly one NVIDIA adapter");
+        empty = localization::Select(L"沒有 GPU 計數器：沒有 GPU，或不只一張 NVIDIA",
+                                     L"No GPU counters: no GPU, or more than one NVIDIA");
     } else if ((table->measured & bit) == 0) {
         empty = localization::Select(L"量測中…", L"Measuring…");
     } else {
@@ -5512,17 +6467,34 @@ void OsdOverlay::DrawDetails(Gdiplus::Graphics& graphics, const Layout& layout,
                                          label);
         }
     }
+    // The row naming the selected process, wherever this table put it.
+    const int selected_place = details_selected_ && !rows.empty()
+                                   ? details::PlaceOf(*table, rows, *details_selected_)
+                                   : -1;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const topapp::DetailsRow& row = table->rows[rows[i]];
         const Gdiplus::RectF line = px(details::RowAt(geometry, static_cast<int>(i)));
         if (i % 2 == 1) {
-            Gdiplus::SolidBrush zebra(Gdiplus::Color(10, 203, 215, 231));
+            Gdiplus::SolidBrush zebra(
+                Gdiplus::Color(compact::BackgroundAlpha(10, background_opacity_), 203, 215, 231));
             graphics.FillRectangle(&zebra, line);
         }
         // The row the footer is about.
         if (static_cast<int>(i) == details_hover_) {
             Gdiplus::SolidBrush lit(Gdiplus::Color(30, 203, 215, 231));
             graphics.FillRectangle(&lit, line);
+        }
+        // The selected row: outlined in the column's accent, inside its own
+        // band so the rows above and below keep theirs.
+        if (static_cast<int>(i) == selected_place) {
+            Gdiplus::SolidBrush tint(
+                Gdiplus::Color(26, sort_accent.GetR(), sort_accent.GetG(), sort_accent.GetB()));
+            graphics.FillRectangle(&tint, line);
+            Gdiplus::Pen edge(
+                Gdiplus::Color(230, sort_accent.GetR(), sort_accent.GetG(), sort_accent.GetB()),
+                1.5F * s);
+            graphics.DrawRectangle(&edge, line.X + 0.75F * s, line.Y + 0.75F * s,
+                                   line.Width - 1.5F * s, line.Height - 1.5F * s);
         }
         for (std::size_t c = 0; c < topapp::kColumnCount; ++c) {
             const auto figure_column = static_cast<topapp::Column>(c);
@@ -5581,8 +6553,14 @@ void OsdOverlay::DrawDetails(Gdiplus::Graphics& graphics, const Layout& layout,
                  muted, Gdiplus::StringAlignmentCenter);
     }
 
+#ifdef GTG_FEATURE_CKP
+    const details::WorkLine* work_hovered =
+        DrawWorkBlock(graphics, s, geometry, sort, table ? &*table : nullptr);
+#endif
+
     // The footer: the hovered row's process and where it works, its path cut
-    // in the middle; otherwise how much was read, and how often, and when the
+    // in the middle, or with no row hovered the selected process -- the one
+    // End would end; otherwise how much was read, and how often, and when the
     // network trace dropped events, that its column is short by them.
     const topapp::Representative* hovered = nullptr;
     if (details_hover_ >= 0 && static_cast<std::size_t>(details_hover_) < rows.size()) {
@@ -5590,17 +6568,33 @@ void OsdOverlay::DrawDetails(Gdiplus::Graphics& graphics, const Layout& layout,
                        .representatives[static_cast<std::size_t>(sort)];
         if (hovered->pid == 0) hovered = nullptr;
     }
+    std::wstring lead;
+    const std::wstring* directory = nullptr;
     if (hovered != nullptr) {
+        lead = details::HoverLead(*hovered);
+        directory = &hovered->directory;
+    } else if (selected_place >= 0) {
+        lead = details::SelectionLead(*details_selected_);
+        directory = &details_selected_->directory;
+    }
+#ifdef GTG_FEATURE_CKP
+    // A hovered job line: which job it is, as cmdkeeper names it.
+    if (work_hovered != nullptr) {
+        DrawText(graphics, details::WorkHover(*work_hovered), px(geometry.footer), footer_font,
+                 muted, Gdiplus::StringAlignmentNear);
+        return;
+    }
+#endif
+    if (!lead.empty()) {
         const Gdiplus::RectF box = px(geometry.footer);
-        const std::wstring lead = details::HoverLead(*hovered);
         const Gdiplus::TextRenderingHint hint = graphics.GetTextRenderingHint();
         graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
         DrawPlain(graphics, lead, box, footer_font, muted);
-        if (!hovered->directory.empty()) {
+        if (!directory->empty()) {
             const float start = DrawnRight(graphics, lead, box, footer_font);
             const PathFormat format;
             Gdiplus::SolidBrush brush(white);
-            graphics.DrawString(hovered->directory.c_str(), -1, &footer_font,
+            graphics.DrawString(directory->c_str(), -1, &footer_font,
                                 {start, box.Y, std::max(0.0F, box.GetRight() - start), box.Height},
                                 &format, &brush);
         }
@@ -5617,12 +6611,154 @@ void OsdOverlay::DrawDetails(Gdiplus::Graphics& graphics, const Layout& layout,
     }
 }
 
+#ifdef GTG_FEATURE_CKP
+// cmdkeeper's live jobs under the rows: a rule and a heading saying how many
+// there are and how many did not fit, then a line per job -- a dot in its
+// state's colour, its title, how long it has run, and its figures in the
+// table's own columns. A job named for a record in alert is drawn raised in
+// that record's accent. Nothing here is a control.
+const details::WorkLine* OsdOverlay::DrawWorkBlock(Gdiplus::Graphics& graphics, const float s,
+                                                   const details::Geometry& geometry,
+                                                   const topapp::Column sort,
+                                                   const topapp::Details* table) const {
+    if (!work_.present) return nullptr;
+    const auto block = details::MakeWorkBlock(geometry);
+    if (!block) return nullptr;
+    const auto px = [s](const details::Box& box) {
+        return Gdiplus::RectF(box.x * s, box.y * s, box.width * s, box.height * s);
+    };
+    const Gdiplus::Color white(245, 245, 248, 252);
+    const Gdiplus::Color muted(170, 205, 214, 226);
+    Gdiplus::FontFamily family(L"Segoe UI");
+    Gdiplus::Font heading_font(&family, details::kHeadingEmDip * s, Gdiplus::FontStyleBold,
+                               Gdiplus::UnitPixel);
+    Gdiplus::Font line_font(&family, details::kWorkEmDip * s, Gdiplus::FontStyleRegular,
+                            Gdiplus::UnitPixel);
+
+    const Gdiplus::RectF heading = px(block->heading);
+    Gdiplus::Pen rule(Gdiplus::Color(60, 203, 215, 231), 1.0F * s);
+    graphics.DrawLine(&rule, heading.X, heading.Y, heading.GetRight(), heading.Y);
+    const std::vector<std::size_t> order = details::WorkOrder(work_, sort);
+    const std::size_t count = order.size();
+    const std::size_t shown = std::min(count, static_cast<std::size_t>(block->lines));
+    std::wstring title;
+    if (count == 0) {
+        title = localization::Select(L"CKP · 沒有執行中的工作", L"CKP · no job running");
+    } else if (shown < count) {
+        title = localization::Format(L"CKP · {} 個工作 · {} 個未列出",
+                                     L"CKP · {} jobs · {} not listed", count, count - shown);
+    } else {
+        title = localization::Format(L"CKP · {} 個工作", L"CKP · {} jobs", count);
+    }
+    DrawText(graphics, title,
+             {heading.X + 4.0F * s, heading.Y, heading.Width - 4.0F * s, heading.Height},
+             heading_font, muted, Gdiplus::StringAlignmentNear);
+
+    const std::int64_t now_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count();
+    const Gdiplus::RectF name_column = px(geometry.name);
+    const details::WorkLine* hovered = nullptr;
+    for (std::size_t i = 0; i < shown; ++i) {
+        const details::WorkLine& job = work_.lines[order[i]];
+        const Gdiplus::RectF line = px(details::WorkLineAt(*block, static_cast<int>(i)));
+        if (job.raised != 0) {
+            for (std::size_t r = 0; r < topapp::kRecordCount; ++r) {
+                const auto record = static_cast<topapp::Record>(r);
+                if ((job.raised & topapp::Bit(record)) == 0) continue;
+                const Gdiplus::Color accent = Accent(MetricOf(topapp::ColumnOf(record)));
+                Gdiplus::SolidBrush band(
+                    Gdiplus::Color(48, accent.GetR(), accent.GetG(), accent.GetB()));
+                graphics.FillRectangle(&band, line);
+                Gdiplus::SolidBrush edge(accent);
+                graphics.FillRectangle(&edge, line.X, line.Y, 2.0F * s, line.Height);
+                break;
+            }
+        }
+        if (static_cast<int>(i) == work_hover_) {
+            hovered = &job;
+            Gdiplus::SolidBrush lit(Gdiplus::Color(30, 203, 215, 231));
+            graphics.FillRectangle(&lit, line);
+        }
+
+        // The state: ready green, running blue, starting or stopping amber,
+        // found running outside cmdkeeper grey.
+        Gdiplus::Color dot(255, 160, 172, 190);
+        switch (job.state) {
+            case ckp::JobState::Ready:
+                dot = Gdiplus::Color(255, 92, 206, 132);
+                break;
+            case ckp::JobState::Running:
+                dot = Gdiplus::Color(255, 110, 180, 255);
+                break;
+            case ckp::JobState::Starting:
+            case ckp::JobState::Stopping:
+                dot = Gdiplus::Color(255, 255, 184, 72);
+                break;
+            case ckp::JobState::Detected:
+            case ckp::JobState::NotLive:
+                break;
+        }
+        const float radius = 3.0F * s;
+        const float cx = name_column.X + 8.0F * s;
+        const float cy = line.Y + line.Height / 2.0F;
+        Gdiplus::SolidBrush dot_brush(dot);
+        graphics.FillEllipse(&dot_brush, cx - radius, cy - radius, radius * 2.0F, radius * 2.0F);
+
+        // The title, then how long it has run at the name column's end.
+        const float text_left = cx + radius + 5.0F * s;
+        const float text_right = name_column.GetRight() - 4.0F * s;
+        std::wstring uptime;
+        if (job.started_unix_ms && now_unix_ms >= *job.started_unix_ms) {
+            uptime = details::FormatUptime(now_unix_ms - *job.started_unix_ms);
+        }
+        const float uptime_width = TextWidth(graphics, uptime, line_font);
+        const Gdiplus::TextRenderingHint hint = graphics.GetTextRenderingHint();
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        const float title_room = std::max(
+            0.0F, text_right - text_left - (uptime.empty() ? 0.0F : uptime_width + 6.0F * s));
+        DrawPlain(graphics, job.title, {text_left, line.Y, title_room, line.Height}, line_font,
+                  white);
+        if (!uptime.empty()) {
+            DrawPlain(graphics, uptime,
+                      {text_right - uptime_width, line.Y, uptime_width + 1.0F * s, line.Height},
+                      line_font, muted);
+        }
+        graphics.SetTextRenderingHint(hint);
+
+        // The figures, in the table's columns. A dash: the job's processes
+        // cannot be told, or the column cannot be measured here. An ellipsis:
+        // not summed yet.
+        for (std::size_t c = 0; c < topapp::kColumnCount; ++c) {
+            const auto column = static_cast<topapp::Column>(c);
+            const auto& value = job.values[c];
+            std::wstring text;
+            if (value) {
+                text = details::FormatValue(column, *value);
+            } else if (table != nullptr && (table->available & topapp::Bit(column)) == 0) {
+                text = L"—";
+            } else if (!job.summed || table == nullptr ||
+                       (table->measured & topapp::Bit(column)) == 0) {
+                text = L"…";
+            } else {
+                text = L"—";
+            }
+            Gdiplus::RectF ink = px(geometry.columns[c]);
+            ink.Y = line.Y;
+            ink.Height = line.Height;
+            ink.Width -= 4.0F * s;
+            DrawText(graphics, text, ink, line_font, value ? white : muted,
+                     Gdiplus::StringAlignmentFar);
+        }
+    }
+    return hovered;
+}
+#endif
+
 // A record asks for attention the way a compact cell does -- its own accent
 // raised behind the bar and its outline made solid, breathing -- never by
-// changing hue: with no labels, colour is what tells the bars apart. FPS is
-// raised when it is unsteady and turns white, a colour no record owns, when it
-// is far from steady; amber and red would make it read as VRAM's or
-// temperature's bar.
+// changing hue: with no labels, colour is what tells the bars apart. FPS only
+// shows its stability; it is never raised.
 void OsdOverlay::DrawTinyCell(Gdiplus::Graphics& graphics, const Layout& layout,
                               const std::uint64_t now_ms, const telemetry::Sample* reading,
                               const bool stale, const std::uint64_t start,
@@ -5633,7 +6769,6 @@ void OsdOverlay::DrawTinyCell(Gdiplus::Graphics& graphics, const Layout& layout,
     const bool animate = animations != FALSE;
     const Gdiplus::Color amber(255, 255, 184, 72);
     const Gdiplus::Color red(255, 255, 82, 92);
-    const Gdiplus::Color white_hot(255, 245, 248, 252);
 
     // The cell takes the header's status colour while protection needs the
     // reader: amber for a temperature warning or safe power, red for a fault.
@@ -5659,7 +6794,8 @@ void OsdOverlay::DrawTinyCell(Gdiplus::Graphics& graphics, const Layout& layout,
             1.5F * s);
         graphics.DrawPath(&outline, &cell_path);
     } else {
-        Gdiplus::SolidBrush fill(Gdiplus::Color(15, 203, 215, 231));
+        Gdiplus::SolidBrush fill(
+            Gdiplus::Color(compact::BackgroundAlpha(15, background_opacity_), 203, 215, 231));
         graphics.FillPath(&fill, &cell_path);
         Gdiplus::Pen outline(Gdiplus::Color(42, 203, 215, 231), s);
         graphics.DrawPath(&outline, &cell_path);
@@ -5672,7 +6808,6 @@ void OsdOverlay::DrawTinyCell(Gdiplus::Graphics& graphics, const Layout& layout,
         std::optional<double> tick;
         bool raised{};
         bool dim{};
-        std::optional<Gdiplus::Color> ink;   // FPS only: far from steady
     };
 
     // The rule is DescribeBar's, the one the state sent to paired hosts is
@@ -5715,9 +6850,6 @@ void OsdOverlay::DrawTinyCell(Gdiplus::Graphics& graphics, const Layout& layout,
         // read live.
         bar.dim = stale && metric != compact::Metric::Ram && metric != compact::Metric::Network &&
                   metric != compact::Metric::Fps;
-        // Amber and red would read as VRAM's and temperature's bars; white is
-        // nobody's.
-        if (state.alarm) bar.ink = white_hot;
         return bar;
     };
 
@@ -5750,9 +6882,8 @@ void OsdOverlay::DrawTinyCell(Gdiplus::Graphics& graphics, const Layout& layout,
             // A reading of zero still stands a little above the floor, so it
             // never looks like the empty track that means no reading.
             const float height = std::max(static_cast<float>(*bar.level) * track.Height, 1.5F * s);
-            const Gdiplus::Color ink = bar.ink.value_or(accent);
             Gdiplus::SolidBrush fill(
-                Gdiplus::Color(bar.dim ? 140 : 235, ink.GetR(), ink.GetG(), ink.GetB()));
+                Gdiplus::Color(bar.dim ? 140 : 235, accent.GetR(), accent.GetG(), accent.GetB()));
             graphics.FillRectangle(&fill, track.X, track.GetBottom() - height, track.Width, height);
         }
         // Where the alert begins, or for FPS where steady is: a reading past

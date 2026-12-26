@@ -155,6 +155,24 @@ SealUpdate(const Crypto& crypto, const Key& direction, SealedHeader header, cons
 }
 #endif
 
+#ifdef GTG_FEATURE_CKP
+// A work datagram, or nothing if sealing failed.
+[[nodiscard]] inline std::optional<std::array<std::uint8_t, kWorkBytes>> SealWork(
+    const Crypto& crypto, const Key& direction, SealedHeader header, const HostWork& work) {
+    header.type = Type::Work;
+    std::array<std::uint8_t, kWorkBytes> datagram{};
+    const auto head = WriteSealedHeader(header);
+    std::memcpy(datagram.data(), head.data(), head.size());
+    auto body = WriteWorkBody(work);
+    const auto out = std::span(datagram).subspan(kSealedHeaderBytes, kWorkBodyBytes);
+    const auto tag = std::span(datagram).subspan<kSealedHeaderBytes + kWorkBodyBytes, kTagBytes>();
+    const bool sealed = crypto.Seal(direction, Nonce(header.sequence), head, body, out, tag);
+    std::memset(body.data(), 0, body.size());
+    if (!sealed) return std::nullopt;
+    return datagram;
+}
+#endif
+
 // Whether a sealed datagram's tag verifies under `direction`, and its state
 // if it is a state datagram. The body is not looked at until the tag has
 // verified.
@@ -166,6 +184,9 @@ struct Opened {
     std::optional<update::hosts::StatusBody> update_status;
     std::optional<update::hosts::TriggerBody> update_trigger;
 #endif
+#ifdef GTG_FEATURE_CKP
+    std::optional<HostWork> work;   // a work datagram whose fields all check
+#endif
 };
 
 [[nodiscard]] inline Opened OpenSealed(const Crypto& crypto, const Key& direction,
@@ -173,7 +194,8 @@ struct Opened {
                                        const std::span<const std::uint8_t> datagram) {
     if (datagram.size() != DatagramBytes(header.type)) return {};
     const std::size_t body_bytes = datagram.size() - kSealedHeaderBytes - kTagBytes;
-    std::array<std::uint8_t, kStateBodyBytes> body{};
+    std::array<std::uint8_t, kMaxSealedBodyBytes> body{};
+    if (body_bytes > body.size()) return {};
     const auto plain = std::span(body).first(body_bytes);
     const std::span<const std::uint8_t, kTagBytes> tag(
         datagram.data() + datagram.size() - kTagBytes, kTagBytes);
@@ -194,6 +216,9 @@ struct Opened {
         std::memcpy(body_copy.data(), plain.data(), body_copy.size());
         opened.update_trigger = body_copy;
     }
+#endif
+#ifdef GTG_FEATURE_CKP
+    if (header.type == Type::Work) opened.work = ReadWorkBody(plain);
 #endif
     std::memset(body.data(), 0, body.size());
     return opened;
